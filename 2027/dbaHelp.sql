@@ -60,6 +60,12 @@ AS
 -- Version:      1.2
 -- Date Revised: December 28, 2026
 -- Author:       William McEvoy
+-- Reason:       Registered dbo.DefineExtendedEvent, which generates Extended Events session DDL
+--               for SQL statements, logins, and logouts without executing that DDL.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.3
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
 -- Reason:       Registered dbo.ShowLoginActivity.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
@@ -182,7 +188,12 @@ VALUES
      N'@Database sysname = NULL, @Action varchar(20) = ''ENABLE'', @TriggerName sysname = N''trg_ProtectDatabaseDDL_Tables'', @PreviewOnly bit = 0',
      N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';',
      N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.'),
-    (10, N'dbo', N'ShowLoginActivity', N'Security',
+    (10, N'dbo', N'DefineExtendedEvent', N'Trace',
+     N'Generates T-SQL that creates an Extended Events session for sql_batch_completed, rpc_completed, login, and logout. Optional @LoginName filters the session to one login. Prints and returns the script and does not execute CREATE EVENT SESSION.',
+     N'@LoginName sysname = NULL, @SessionName sysname = NULL, @Target varchar(20) = ''event_file'', @FilePath nvarchar(4000) = NULL, @MaxFileSizeMB int = 50, @MaxRolloverFiles int = 5, @IncludeSystemSessions bit = 0',
+     N'EXEC dbo.DefineExtendedEvent;',
+     N'@LoginName NULL captures every login. A value filters on sqlserver.server_principal_name and sqlserver.session_server_principal_name. @SessionName defaults to CaptureSqlAndLogins. @Target is event_file or ring_buffer. @FilePath defaults to the instance error-log directory. Review the script before running it. Failed logins are not included.'),
+    (11, N'dbo', N'ShowLoginActivity', N'Security',
      N'Searches traces, audits, Extended Events, error logs, live sessions, login metadata, ring buffers, and leftover log-folder files for proof of logins for one login name. Lists time, login name, and source of each match.',
      N'@LoginName sysname, @Days int = NULL, @Level varchar(20) = ''default'', @TopN int = 500, @MaxLogArchives int = 6',
      N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';',
@@ -224,6 +235,10 @@ VALUES
     (N'ProtectDatabaseDDL', 2, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''STATUS'';'),
     (N'ProtectDatabaseDDL', 3, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''DISABLE'';'),
     (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;'),
+    (N'DefineExtendedEvent', 1, N'EXEC dbo.DefineExtendedEvent;'),
+    (N'DefineExtendedEvent', 2, N'EXEC dbo.DefineExtendedEvent @LoginName = N''SomeLogin'';'),
+    (N'DefineExtendedEvent', 3, N'EXEC dbo.DefineExtendedEvent @LoginName = N''DOMAIN\SomeLogin'', @SessionName = N''WatchOneLogin'';'),
+    (N'DefineExtendedEvent', 4, N'EXEC dbo.DefineExtendedEvent @Target = ''ring_buffer'';'),
     (N'ShowLoginActivity', 1, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';'),
     (N'ShowLoginActivity', 2, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 7;'),
     (N'ShowLoginActivity', 3, N'EXEC dbo.ShowLoginActivity @LoginName = N''DOMAIN\SomeLogin'', @Days = 30, @Level = ''detailed'', @TopN = 200;')
