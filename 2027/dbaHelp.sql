@@ -57,6 +57,12 @@ AS
 -- Author:       William McEvoy
 -- Reason:       Registered all 8 new 2027 procedures in the catalog.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.2
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.DefineExtendedEvent, which generates Extended Events session DDL
+--               for SQL statements, logins, and logouts without executing that DDL.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -176,7 +182,12 @@ VALUES
      N'Creates, updates, disables, drops, or reports a database DDL trigger that blocks CREATE TABLE, ALTER TABLE, DROP TABLE, and table or table-column RENAME unless the login is a sysadmin.',
      N'@Database sysname = NULL, @Action varchar(20) = ''ENABLE'', @TriggerName sysname = N''trg_ProtectDatabaseDDL_Tables'', @PreviewOnly bit = 0',
      N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';',
-     N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.')
+     N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.'),
+    (10, N'dbo', N'DefineExtendedEvent', N'Trace',
+     N'Generates T-SQL that creates an Extended Events session for sql_batch_completed, rpc_completed, login, and logout. Optional @LoginName filters the session to one login. Prints and returns the script and does not execute CREATE EVENT SESSION.',
+     N'@LoginName sysname = NULL, @SessionName sysname = NULL, @Target varchar(20) = ''event_file'', @FilePath nvarchar(4000) = NULL, @MaxFileSizeMB int = 50, @MaxRolloverFiles int = 5, @IncludeSystemSessions bit = 0',
+     N'EXEC dbo.DefineExtendedEvent;',
+     N'@LoginName NULL captures every login. A value filters on sqlserver.server_principal_name and sqlserver.session_server_principal_name. @SessionName defaults to CaptureSqlAndLogins. @Target is event_file or ring_buffer. @FilePath defaults to the instance error-log directory. Review the script before running it. Failed logins are not included.')
 ;
 
 INSERT INTO @Usage
@@ -213,7 +224,11 @@ VALUES
     (N'ProtectDatabaseDDL', 1, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';'),
     (N'ProtectDatabaseDDL', 2, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''STATUS'';'),
     (N'ProtectDatabaseDDL', 3, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''DISABLE'';'),
-    (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;')
+    (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;'),
+    (N'DefineExtendedEvent', 1, N'EXEC dbo.DefineExtendedEvent;'),
+    (N'DefineExtendedEvent', 2, N'EXEC dbo.DefineExtendedEvent @LoginName = N''SomeLogin'';'),
+    (N'DefineExtendedEvent', 3, N'EXEC dbo.DefineExtendedEvent @LoginName = N''DOMAIN\SomeLogin'', @SessionName = N''WatchOneLogin'';'),
+    (N'DefineExtendedEvent', 4, N'EXEC dbo.DefineExtendedEvent @Target = ''ring_buffer'';')
 ;
 
 DECLARE @Matches TABLE
