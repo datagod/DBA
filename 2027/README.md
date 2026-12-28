@@ -14,4 +14,16 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.FindSuspiciousActivity` | `FindSuspiciousActivity.sql` | Scans the error log, default / black-box traces, and server file audits for suspicious activity. |
 | `dbo.ProtectDatabaseDDL` | `ProtectDatabaseDDL.sql` | Manages a database DDL trigger that blocks table changes unless the login is a sysadmin. |
 | `dbo.DefineExtendedEvent` | `DefineExtendedEvent.sql` | Generates T-SQL for an Extended Events session that captures SQL statements, logins, and logouts. Optional login filter. Does not execute the generated session DDL. |
-| `dbo.ShowLoginActivity` | `ShowLoginActivity.sql` | Searches traces, audits, Extended Events, error logs, live sessions, and login metadata for proof of logins for one login name. |
+| `dbo.ShowLoginActivity` | `ShowLoginActivity.sql` | Searches traces, audits, Extended Events, error logs, live sessions, and login metadata for proof of logins for one login name. Default window is 7 days; `@StartDate` / `@EndDate` set an explicit range. |
+
+## ShowLoginActivity
+
+```sql
+EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin';
+EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @Days = 7;
+EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @StartDate = '20261201', @EndDate = '20261228';
+EXEC dbo.ShowLoginActivity @LoginName = N'DOMAIN\SomeLogin', @Days = 30, @Level = 'detailed', @TopN = 200;
+EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @Days = 0, @IncludeOrphanedFiles = 1;
+```
+
+`@Days` defaults to 7. `@StartDate` / `@EndDate` override `@Days`. `@Days = 0` scans every retained event. Leftover `.trc` / `.xel` / `.sqlaudit` files are skipped unless `@IncludeOrphanedFiles = 1`. The second result set reports the active date window and elapsed seconds for each source.

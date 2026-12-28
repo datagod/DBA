@@ -68,6 +68,12 @@ AS
 -- Author:       William McEvoy
 -- Reason:       Registered dbo.ShowLoginActivity.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.4
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Documented ShowLoginActivity date-range parameters, the 7-day default window,
+--               and per-source elapsed seconds.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -195,9 +201,9 @@ VALUES
      N'@LoginName NULL captures every login. A value filters on sqlserver.server_principal_name and sqlserver.session_server_principal_name. @SessionName defaults to CaptureSqlAndLogins. @Target is event_file or ring_buffer. @FilePath defaults to the instance error-log directory. Review the script before running it. Failed logins are not included.'),
     (11, N'dbo', N'ShowLoginActivity', N'Security',
      N'Searches traces, audits, Extended Events, error logs, live sessions, login metadata, ring buffers, and leftover log-folder files for proof of logins for one login name. Lists time, login name, and source of each match.',
-     N'@LoginName sysname, @Days int = NULL, @Level varchar(20) = ''default'', @TopN int = 500, @MaxLogArchives int = 6',
+     N'@LoginName sysname, @Days int = 7, @StartDate datetime2(0) = NULL, @EndDate datetime2(0) = NULL, @Level varchar(20) = ''default'', @TopN int = 500, @MaxLogArchives int = 6, @IncludeOrphanedFiles bit = 0',
      N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';',
-     N'@LoginName is required. @Days = NULL keeps every retained event. @Level is default or detailed. Missing or unreadable sources are noted; the procedure still succeeds. Traces need ALTER TRACE, audit files need CONTROL SERVER on SQL Server 2019, and the error log needs EXECUTE on xp_readerrorlog.')
+     N'@LoginName is required. Default window is the last 7 days. @StartDate / @EndDate set an explicit local-time range and override @Days. @Days = 0 keeps every retained event. @IncludeOrphanedFiles = 1 scans leftover log-folder files. The source summary reports the date window and elapsed seconds. @Level is default or detailed. Missing or unreadable sources are noted; the procedure still succeeds. Traces need ALTER TRACE, audit files need CONTROL SERVER on SQL Server 2019, and the error log needs EXECUTE on xp_readerrorlog.')
 ;
 
 INSERT INTO @Usage
@@ -241,7 +247,9 @@ VALUES
     (N'DefineExtendedEvent', 4, N'EXEC dbo.DefineExtendedEvent @Target = ''ring_buffer'';'),
     (N'ShowLoginActivity', 1, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';'),
     (N'ShowLoginActivity', 2, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 7;'),
-    (N'ShowLoginActivity', 3, N'EXEC dbo.ShowLoginActivity @LoginName = N''DOMAIN\SomeLogin'', @Days = 30, @Level = ''detailed'', @TopN = 200;')
+    (N'ShowLoginActivity', 3, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @StartDate = ''20261201'', @EndDate = ''20261228'';'),
+    (N'ShowLoginActivity', 4, N'EXEC dbo.ShowLoginActivity @LoginName = N''DOMAIN\SomeLogin'', @Days = 30, @Level = ''detailed'', @TopN = 200;'),
+    (N'ShowLoginActivity', 5, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 0, @IncludeOrphanedFiles = 1;')
 ;
 
 DECLARE @Matches TABLE

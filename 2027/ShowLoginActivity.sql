@@ -7,7 +7,9 @@
   Deploy to the tool database, then execute:
     EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin';
     EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @Days = 7;
+    EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @StartDate = '20261201', @EndDate = '20261228';
     EXEC dbo.ShowLoginActivity @LoginName = N'DOMAIN\SomeLogin', @Days = 30, @Level = 'detailed', @TopN = 200;
+    EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @Days = 0, @IncludeOrphanedFiles = 1;
 
   Searches every reachable SQL Server login-evidence source for one login
   name and lists the time, login name, and source of each match, plus
@@ -21,11 +23,15 @@
 
   A source that is disabled, empty, or not readable is recorded in the
   second result set and skipped. The procedure still returns both result
-  sets. @Days = NULL keeps every retained event. @Level = 'default'
-  returns login, logout, failed-login, and account-activity evidence.
-  @Level = 'detailed' also returns other matching trace, audit, and
-  Extended Events rows for that login. Windows names match either
-  DOMAIN\login or the login suffix. Matching is case-insensitive.
+  sets. The default window is the last 7 days. @StartDate / @EndDate set
+  an explicit local-time range and override @Days. @Days = 0 keeps every
+  retained event. @IncludeOrphanedFiles = 1 also scans leftover log-folder
+  files. @Level = 'default' returns login, logout, failed-login, and
+  account-activity evidence. @Level = 'detailed' also returns other
+  matching trace, audit, and Extended Events rows for that login.
+  Windows names match either DOMAIN\login or the login suffix. Matching
+  is case-insensitive. The source summary reports the active date window
+  and elapsed seconds for each source.
 */
 
 SET ANSI_NULLS ON
@@ -45,11 +51,14 @@ GO
 
 CREATE PROCEDURE dbo.ShowLoginActivity
 (
-    @LoginName      sysname,
-    @Days           int          = NULL,
-    @Level          varchar(20)  = 'default',
-    @TopN           int          = 500,
-    @MaxLogArchives int          = 6
+    @LoginName             sysname,
+    @Days                  int          = 7,
+    @StartDate             datetime2(0) = NULL,
+    @EndDate               datetime2(0) = NULL,
+    @Level                 varchar(20)  = 'default',
+    @TopN                  int          = 500,
+    @MaxLogArchives        int          = 6,
+    @IncludeOrphanedFiles  bit          = 0
 )
 AS
 ---------------------------------------------------------------------------------------------------
@@ -58,14 +67,21 @@ AS
 -- Description:  Searches traces, audits, Extended Events, error logs, live DMVs, login metadata,
 --               ring buffers, and leftover log-folder files for proof of logins for @LoginName.
 --               Result set 1 lists time, login name, source, and context. Result set 2 lists
---               each source, match count, and skip or error notes. Missing permissions or
---               disabled sources are noted; the procedure still succeeds. Requires SQL Server
---               2019 or later.
+--               each source, match count, date window, elapsed seconds, and skip or error notes.
+--               Missing permissions or disabled sources are noted; the procedure still succeeds.
+--               Requires SQL Server 2019 or later.
 ---------------------------------------------------------------------------------------------------
 -- Version:      1.0
 -- Date Revised: December 28, 2026
 -- Author:       William McEvoy
 -- Reason:       Initial release.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.1
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Default the scan to 7 days, add @StartDate / @EndDate, push date and login
+--               filters into every source, skip leftover log-folder files unless requested,
+--               and report per-source elapsed seconds.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 SET XACT_ABORT OFF
@@ -78,11 +94,15 @@ DECLARE
     @ProductVersion        varchar(30),
     @LevelNorm             varchar(20),
     @LoginNameLower        nvarchar(256),
+    @LoginLike             nvarchar(256),
     @LoginHasDomain        bit,
-    @StartTime             datetime,
-    @EndTime               datetime,
+    @StartTime             datetime2(0),
+    @EndTime               datetime2(0),
     @StartTimeUtc          datetime2(0),
+    @EndTimeUtc            datetime2(0),
     @UtcOffsetMinutes      int,
+    @SourceStarted         datetime2(7),
+    @ElapsedSeconds        decimal(10, 3),
     @RowLimit              int,
     @ArchiveNo             int,
     @ArchiveMax            int,
@@ -176,12 +196,14 @@ END
 IF @Level IS NULL SET @Level = 'default'
 IF @TopN IS NULL SET @TopN = 500
 IF @MaxLogArchives IS NULL SET @MaxLogArchives = 6
-IF @Days IS NOT NULL AND @Days < 1
+IF @Days IS NULL SET @Days = 7
+IF @IncludeOrphanedFiles IS NULL SET @IncludeOrphanedFiles = 0
+IF @Days < 0
 BEGIN
-    RAISERROR('@Days must be NULL (every retained event) or a lookback of 1 or greater.', 16, 1)
+    RAISERROR('@Days must be 0 (every retained event) or a lookback of 1 or greater. The default is 7.', 16, 1)
     RETURN
 END
-IF @Days IS NOT NULL AND @Days > 3650 SET @Days = 3650
+IF @Days > 3650 SET @Days = 3650
 IF @TopN < 0
 BEGIN
     RAISERROR('@TopN must be 0 (every matching event) or a positive row limit.', 16, 1)
@@ -195,21 +217,39 @@ BEGIN
     RAISERROR('@Level must be ''default'' or ''detailed''.', 16, 1)
     RETURN
 END
+IF @StartDate IS NOT NULL AND @EndDate IS NOT NULL AND @StartDate > @EndDate
+BEGIN
+    RAISERROR('@StartDate must be less than or equal to @EndDate.', 16, 1)
+    RETURN
+END
 
 SET @LoginNameLower = LOWER(@LoginName)
+SET @LoginLike = REPLACE(REPLACE(REPLACE(@LoginName, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]')
 SET @LoginHasDomain = CASE WHEN CHARINDEX(N'\', @LoginName) > 0 THEN 1 ELSE 0 END
-SET @EndTime = GETDATE()
 SET @UtcOffsetMinutes = DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME())
-IF @Days IS NULL
-BEGIN
-    SET @StartTime = NULL
-    SET @StartTimeUtc = NULL
-END
+IF @EndDate IS NOT NULL
+    SET @EndTime = @EndDate
 ELSE
-BEGIN
+    SET @EndTime = CONVERT(datetime2(0), SYSDATETIME())
+IF @StartDate IS NOT NULL
+    SET @StartTime = @StartDate
+ELSE IF @Days = 0
+    SET @StartTime = NULL
+ELSE
     SET @StartTime = DATEADD(DAY, -@Days, @EndTime)
-    SET @StartTimeUtc = DATEADD(DAY, -@Days, SYSUTCDATETIME())
+IF @StartTime IS NOT NULL AND @StartTime > @EndTime
+BEGIN
+    RAISERROR('The resolved start of the date window is after the end of the date window.', 16, 1)
+    RETURN
 END
+IF @StartTime IS NULL
+    SET @StartTimeUtc = NULL
+ELSE
+    SET @StartTimeUtc = DATEADD(MINUTE, -@UtcOffsetMinutes, CONVERT(datetime2(0), @StartTime))
+IF @EndDate IS NULL
+    SET @EndTimeUtc = SYSUTCDATETIME()
+ELSE
+    SET @EndTimeUtc = DATEADD(MINUTE, -@UtcOffsetMinutes, CONVERT(datetime2(0), @EndTime))
 SET @ArchiveMax = @MaxLogArchives - 1
 IF @TopN = 0
     SET @RowLimit = 2147483647
@@ -229,6 +269,7 @@ IF OBJECT_ID('tempdb..#LoadedFiles') IS NOT NULL DROP TABLE #LoadedFiles
 IF OBJECT_ID('tempdb..#AuditFiles') IS NOT NULL DROP TABLE #AuditFiles
 IF OBJECT_ID('tempdb..#XeSessions') IS NOT NULL DROP TABLE #XeSessions
 IF OBJECT_ID('tempdb..#XeFiles') IS NOT NULL DROP TABLE #XeFiles
+IF OBJECT_ID('tempdb..#XeReadFiles') IS NOT NULL DROP TABLE #XeReadFiles
 IF OBJECT_ID('tempdb..#DiskFiles') IS NOT NULL DROP TABLE #DiskFiles
 
 CREATE TABLE #Sources
@@ -238,6 +279,9 @@ CREATE TABLE #Sources
     Status          varchar(20)    NOT NULL,
     EventsExamined  int            NOT NULL,
     MatchCount      int            NOT NULL,
+    WindowStart     datetime2(0)   NULL,
+    WindowEnd       datetime2(0)   NULL,
+    ElapsedSeconds  decimal(10, 3) NOT NULL,
     Notes           nvarchar(1000) NULL
 )
 CREATE TABLE #Activity
@@ -320,16 +364,24 @@ CREATE TABLE #XeFiles
     SessionName   sysname        NOT NULL,
     FilePattern   nvarchar(400)  NOT NULL
 )
-CREATE TABLE #DiskFiles
+CREATE TABLE #XeReadFiles
 (
     FileRowID     int IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    FileKind      varchar(10)    NOT NULL,
-    FullFilePath  nvarchar(400)  NOT NULL
+    SessionName   sysname        NOT NULL,
+    FilePath      nvarchar(400)  NOT NULL
+)
+CREATE TABLE #DiskFiles
+(
+    FileRowID      int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    FileKind       varchar(10)    NOT NULL,
+    FullFilePath   nvarchar(400)  NOT NULL,
+    LastWriteTime  datetime       NULL
 )
 
 ---------------------------------------------------------------------
 -- Login security metadata                                         --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @Notes = N''
@@ -375,6 +427,7 @@ BEGIN TRY
 
         IF @PrincipalCreate IS NOT NULL
            AND (@StartTime IS NULL OR @PrincipalCreate >= @StartTime)
+           AND @PrincipalCreate <= @EndTime
         BEGIN
             INSERT INTO #Activity (EventTime, EventTimeUtc, LoginName, Source, EventType, Outcome, HostName, ApplicationName, DatabaseName, ClientAddress, SessionId, Detail, SourceFile)
             VALUES (
@@ -394,6 +447,7 @@ BEGIN TRY
         IF @PrincipalModify IS NOT NULL
            AND (@PrincipalCreate IS NULL OR @PrincipalModify <> @PrincipalCreate)
            AND (@StartTime IS NULL OR @PrincipalModify >= @StartTime)
+           AND @PrincipalModify <= @EndTime
         BEGIN
             INSERT INTO #Activity (EventTime, EventTimeUtc, LoginName, Source, EventType, Outcome, HostName, ApplicationName, DatabaseName, ClientAddress, SessionId, Detail, SourceFile)
             VALUES (
@@ -433,6 +487,7 @@ BEGIN TRY
 
         IF @BadPasswordTime IS NOT NULL
            AND (@StartTime IS NULL OR @BadPasswordTime >= @StartTime)
+           AND @BadPasswordTime <= @EndTime
         BEGIN
             INSERT INTO #Activity (EventTime, EventTimeUtc, LoginName, Source, EventType, Outcome, HostName, ApplicationName, DatabaseName, ClientAddress, SessionId, Detail, SourceFile)
             VALUES (
@@ -452,6 +507,7 @@ BEGIN TRY
 
         IF @LockoutTime IS NOT NULL
            AND (@StartTime IS NULL OR @LockoutTime >= @StartTime)
+           AND @LockoutTime <= @EndTime
         BEGIN
             INSERT INTO #Activity (EventTime, EventTimeUtc, LoginName, Source, EventType, Outcome, HostName, ApplicationName, DatabaseName, ClientAddress, SessionId, Detail, SourceFile)
             VALUES (
@@ -470,6 +526,7 @@ BEGIN TRY
 
         IF @PasswordLastSetTime IS NOT NULL
            AND (@StartTime IS NULL OR @PasswordLastSetTime >= @StartTime)
+           AND @PasswordLastSetTime <= @EndTime
         BEGIN
             INSERT INTO #Activity (EventTime, EventTimeUtc, LoginName, Source, EventType, Outcome, HostName, ApplicationName, DatabaseName, ClientAddress, SessionId, Detail, SourceFile)
             VALUES (
@@ -499,12 +556,14 @@ BEGIN CATCH
     SET @EventsExamined = 0
 END CATCH
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'Login Security Metadata', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'Login Security Metadata', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- Active sessions and connections                                 --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @Notes = N''
@@ -560,6 +619,7 @@ BEGIN TRY
                 )
            )
        AND (@StartTime IS NULL OR s.login_time >= @StartTime)
+       AND s.login_time <= @EndTime
 
     IF @LevelNorm = 'detailed'
     BEGIN
@@ -604,6 +664,7 @@ BEGIN TRY
                )
            AND s.last_request_start_time IS NOT NULL
            AND (@StartTime IS NULL OR s.last_request_start_time >= @StartTime)
+           AND s.last_request_start_time <= @EndTime
     END
 
     SET @Notes = N'Live DMV snapshot. VIEW SERVER STATE is required to see other logins.'
@@ -614,15 +675,20 @@ BEGIN CATCH
     SET @EventsExamined = 0
 END CATCH
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'Active Sessions', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'Active Sessions', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- SQL Server error log                                            --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
-SET @Notes = N'Scanned SQL Server error log archives 0 through ' + CONVERT(nvarchar(11), @ArchiveMax) + N'.'
+SET @Notes = N'Scanned SQL Server error log archives 0 through ' + CONVERT(nvarchar(11), @ArchiveMax)
+    + N' with xp_readerrorlog date bounds'
+    + CASE WHEN @StartTime IS NULL THEN N' (open start)' ELSE N' from ' + CONVERT(varchar(19), @StartTime, 120) END
+    + N' through ' + CONVERT(varchar(19), @EndTime, 120) + N'.'
 SET @Status = 'Scanned'
 SET @ArchiveNo = 0
 WHILE @ArchiveNo <= @ArchiveMax
@@ -630,30 +696,33 @@ BEGIN
     BEGIN TRY
         TRUNCATE TABLE #ErrorLogRaw
         INSERT INTO #ErrorLogRaw (LogDate, ProcessInfo, Text)
-        EXEC sys.xp_readerrorlog @ArchiveNo, 1, N'Login failed for user', NULL, @StartTime, @EndTime, N'asc'
+        EXEC sys.xp_readerrorlog @ArchiveNo, 1, N'Login failed for user', @LoginName, @StartTime, @EndTime, N'asc'
         INSERT INTO #ErrorLog (ArchiveNo, LogType, LogDate, ProcessInfo, Text)
         SELECT @ArchiveNo, 1, LogDate, ProcessInfo, Text FROM #ErrorLogRaw
 
         TRUNCATE TABLE #ErrorLogRaw
         INSERT INTO #ErrorLogRaw (LogDate, ProcessInfo, Text)
-        EXEC sys.xp_readerrorlog @ArchiveNo, 1, N'Login succeeded for user', NULL, @StartTime, @EndTime, N'asc'
+        EXEC sys.xp_readerrorlog @ArchiveNo, 1, N'Login succeeded for user', @LoginName, @StartTime, @EndTime, N'asc'
         INSERT INTO #ErrorLog (ArchiveNo, LogType, LogDate, ProcessInfo, Text)
         SELECT @ArchiveNo, 1, LogDate, ProcessInfo, Text FROM #ErrorLogRaw
 
-        TRUNCATE TABLE #ErrorLogRaw
-        INSERT INTO #ErrorLogRaw (LogDate, ProcessInfo, Text)
-        EXEC sys.xp_readerrorlog @ArchiveNo, 1, @LoginName, NULL, @StartTime, @EndTime, N'asc'
-        INSERT INTO #ErrorLog (ArchiveNo, LogType, LogDate, ProcessInfo, Text)
-        SELECT @ArchiveNo, 1, r.LogDate, r.ProcessInfo, r.Text
-          FROM #ErrorLogRaw AS r
-         WHERE NOT EXISTS (
-                SELECT 1
-                  FROM #ErrorLog AS e
-                 WHERE e.ArchiveNo = @ArchiveNo
-                   AND e.LogType = 1
-                   AND ISNULL(e.LogDate, '19000101') = ISNULL(r.LogDate, '19000101')
-                   AND ISNULL(e.Text, N'') = ISNULL(r.Text, N'')
-               )
+        IF @LevelNorm = 'detailed'
+        BEGIN
+            TRUNCATE TABLE #ErrorLogRaw
+            INSERT INTO #ErrorLogRaw (LogDate, ProcessInfo, Text)
+            EXEC sys.xp_readerrorlog @ArchiveNo, 1, @LoginName, NULL, @StartTime, @EndTime, N'asc'
+            INSERT INTO #ErrorLog (ArchiveNo, LogType, LogDate, ProcessInfo, Text)
+            SELECT @ArchiveNo, 1, r.LogDate, r.ProcessInfo, r.Text
+              FROM #ErrorLogRaw AS r
+             WHERE NOT EXISTS (
+                    SELECT 1
+                      FROM #ErrorLog AS e
+                     WHERE e.ArchiveNo = @ArchiveNo
+                       AND e.LogType = 1
+                       AND ISNULL(e.LogDate, '19000101') = ISNULL(r.LogDate, '19000101')
+                       AND ISNULL(e.Text, N'') = ISNULL(r.Text, N'')
+                   )
+        END
     END TRY
     BEGIN CATCH
         SET @ErrMsg = ERROR_MESSAGE()
@@ -736,12 +805,14 @@ BEGIN
         SET @Notes = @Notes + N' No successful-login messages were present; login auditing may be set to failed logins only.'
 END
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'SQL Server Error Log', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'SQL Server Error Log', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- SQL Agent error log                                             --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @Notes = N'Scanned SQL Agent error log archives 0 through ' + CONVERT(nvarchar(11), @ArchiveMax) + N'.'
@@ -808,12 +879,14 @@ BEGIN
            )
 END
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'SQL Agent Error Log', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'SQL Agent Error Log', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- Default trace / black box / stored file traces                  --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @FilesRead = 0
@@ -1052,6 +1125,7 @@ BEGIN TRY
                           LEFT JOIN sys.trace_events AS te
                             ON te.trace_event_id = tr.EventClass
                          WHERE (@StartTime IS NULL OR COALESCE(tr.StartTime, tr.EndTime) >= @StartTime)
+                           AND COALESCE(tr.StartTime, tr.EndTime) <= @EndTime
                            AND (
                                     LOWER(ISNULL(CONVERT(nvarchar(256), tr.LoginName), N'')) = @LoginNameLower
                                  OR LOWER(ISNULL(CONVERT(nvarchar(256), tr.SessionLoginName), N'')) = @LoginNameLower
@@ -1126,6 +1200,7 @@ BEGIN TRY
                           LEFT JOIN sys.trace_events AS te
                             ON te.trace_event_id = tr.EventClass
                          WHERE (@StartTime IS NULL OR COALESCE(tr.StartTime, tr.EndTime) >= @StartTime)
+                           AND COALESCE(tr.StartTime, tr.EndTime) <= @EndTime
                            AND (
                                     LOWER(ISNULL(CONVERT(nvarchar(256), tr.LoginName), N'')) = @LoginNameLower
                                  OR LOWER(ISNULL(CONVERT(nvarchar(256), tr.SessionLoginName), N'')) = @LoginNameLower
@@ -1200,12 +1275,14 @@ BEGIN CATCH
     SET @EventsExamined = 0
 END CATCH
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'Default Trace / Black Box', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'Default Trace / Black Box', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- SQL Server file audits                                          --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @AuditsFound = 0
@@ -1290,6 +1367,13 @@ BEGIN TRY
                       LEFT JOIN (SELECT action_id, name = MIN(name) FROM sys.dm_audit_actions GROUP BY action_id) AS da
                         ON da.action_id = f.action_id
                      WHERE (@StartTimeUtc IS NULL OR f.event_time >= @StartTimeUtc)
+                       AND f.event_time <= @EndTimeUtc
+                       AND (
+                                CONVERT(nvarchar(256), f.server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                             OR CONVERT(nvarchar(256), f.session_server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                             OR CONVERT(nvarchar(256), f.target_server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                             OR CONVERT(nvarchar(256), f.database_principal_name) LIKE N'%' + @LoginLike + N'%'
+                           )
                        AND (
                                 LOWER(ISNULL(CONVERT(nvarchar(256), f.server_principal_name), N'')) = @LoginNameLower
                              OR LOWER(ISNULL(CONVERT(nvarchar(256), f.session_server_principal_name), N'')) = @LoginNameLower
@@ -1358,6 +1442,13 @@ BEGIN TRY
                           LEFT JOIN (SELECT action_id, name = MIN(name) FROM sys.dm_audit_actions GROUP BY action_id) AS da
                             ON da.action_id = f.action_id
                          WHERE (@StartTimeUtc IS NULL OR f.event_time >= @StartTimeUtc)
+                           AND f.event_time <= @EndTimeUtc
+                           AND (
+                                    CONVERT(nvarchar(256), f.server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                                 OR CONVERT(nvarchar(256), f.session_server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                                 OR CONVERT(nvarchar(256), f.target_server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                                 OR CONVERT(nvarchar(256), f.database_principal_name) LIKE N'%' + @LoginLike + N'%'
+                               )
                            AND (
                                     LOWER(ISNULL(CONVERT(nvarchar(256), f.server_principal_name), N'')) = @LoginNameLower
                                  OR LOWER(ISNULL(CONVERT(nvarchar(256), f.session_server_principal_name), N'')) = @LoginNameLower
@@ -1411,12 +1502,14 @@ BEGIN CATCH
     SET @EventsExamined = 0
 END CATCH
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'SQL Server File Audits', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'SQL Server File Audits', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- Extended Events                                                 --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @SessionsFound = 0
@@ -1468,6 +1561,7 @@ BEGIN TRY
           FROM sys.dm_xe_sessions AS sess
          INNER JOIN sys.dm_xe_session_targets AS tgt
             ON tgt.event_session_address = sess.address
+         CROSS APPLY (SELECT TargetText = CONVERT(nvarchar(max), tgt.target_data)) AS tt
          CROSS APPLY (SELECT TargetXml = TRY_CONVERT(xml, tgt.target_data)) AS tx
          CROSS APPLY tx.TargetXml.nodes('/RingBufferTarget/event') AS n(e)
          CROSS APPLY
@@ -1497,8 +1591,10 @@ BEGIN TRY
                 ), 1500)
          ) AS ev
          WHERE tgt.target_name = N'ring_buffer'
+           AND tt.TargetText LIKE N'%' + @LoginLike + N'%'
            AND tx.TargetXml IS NOT NULL
            AND (@StartTimeUtc IS NULL OR ev.EventTimeUtc >= @StartTimeUtc)
+           AND ev.EventTimeUtc <= @EndTimeUtc
            AND (
                     LOWER(ISNULL(ev.LoginFromEvent, N'')) = @LoginNameLower
                  OR (
@@ -1579,6 +1675,12 @@ BEGIN TRY
          WHERE NOT EXISTS (SELECT 1 FROM #XeFiles AS xf WHERE xf.SessionName = xs.SessionName)
     END
 
+    SET @CanEnumerate = 0
+    IF ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 1
+        SET @CanEnumerate = 1
+    ELSE IF ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0) = 1
+        SET @CanEnumerate = 1
+
     SET @RowID = 0
     WHILE 1 = 1
     BEGIN
@@ -1586,6 +1688,51 @@ BEGIN TRY
         IF @RowID IS NULL BREAK
         SELECT @SessionName = SessionName, @XePattern = FilePattern
           FROM #XeFiles
+         WHERE FileRowID = @RowID
+
+        SET @PosBack = CHARINDEX(N'\', REVERSE(@XePattern))
+        SET @PosFwd = CHARINDEX(N'/', REVERSE(@XePattern))
+        IF @PosBack = 0 SET @Pos = @PosFwd
+        ELSE IF @PosFwd = 0 SET @Pos = @PosBack
+        ELSE IF @PosBack < @PosFwd SET @Pos = @PosBack
+        ELSE SET @Pos = @PosFwd
+        IF @Pos = 0
+        BEGIN
+            SET @Directory = N''
+            SET @FileName = @XePattern
+        END
+        ELSE
+        BEGIN
+            SET @FileName = RIGHT(@XePattern, @Pos - 1)
+            SET @Directory = LEFT(@XePattern, LEN(@XePattern) - @Pos + 1)
+        END
+
+        IF @CanEnumerate = 1 AND @Directory <> N'' AND CHARINDEX(N'*', @FileName) > 0
+        BEGIN
+            BEGIN TRY
+                INSERT INTO #XeReadFiles (SessionName, FilePath)
+                SELECT @SessionName, fs.full_filesystem_path
+                  FROM sys.dm_os_enumerate_filesystem(@Directory, @FileName) AS fs
+                 WHERE fs.is_directory = 0
+                   AND (@StartTime IS NULL OR fs.last_write_time IS NULL OR fs.last_write_time >= @StartTime)
+            END TRY
+            BEGIN CATCH
+                INSERT INTO #XeReadFiles (SessionName, FilePath)
+                VALUES (@SessionName, @XePattern)
+            END CATCH
+        END
+        ELSE
+            INSERT INTO #XeReadFiles (SessionName, FilePath)
+            VALUES (@SessionName, @XePattern)
+    END
+
+    SET @RowID = 0
+    WHILE 1 = 1
+    BEGIN
+        SELECT @RowID = MIN(FileRowID) FROM #XeReadFiles WHERE FileRowID > @RowID
+        IF @RowID IS NULL BREAK
+        SELECT @SessionName = SessionName, @XePattern = FilePath
+          FROM #XeReadFiles
          WHERE FileRowID = @RowID
         IF EXISTS (SELECT 1 FROM #LoadedFiles WHERE FilePath = @XePattern)
             CONTINUE
@@ -1613,7 +1760,25 @@ BEGIN TRY
                     + CASE WHEN ev.MessageText IS NOT NULL THEN N'; ' + ev.MessageText ELSE N'' END
                 , 2000),
                 CONVERT(nvarchar(400), xf.file_name)
-              FROM sys.fn_xe_file_target_read_file(@XePattern, NULL, NULL, NULL) AS xf
+              FROM
+              (
+                    SELECT
+                        xf.file_name,
+                        xf.object_name,
+                        xf.timestamp_utc,
+                        xf.event_data
+                      FROM sys.fn_xe_file_target_read_file(@XePattern, NULL, NULL, NULL) AS xf
+                     WHERE (@StartTimeUtc IS NULL OR xf.timestamp_utc >= @StartTimeUtc)
+                       AND (xf.timestamp_utc IS NULL OR xf.timestamp_utc <= @EndTimeUtc)
+                       AND xf.event_data LIKE N'%' + @LoginLike + N'%'
+                       AND (
+                                @LevelNorm = 'detailed'
+                             OR xf.object_name IN (N'login', N'logout', N'error_reported', N'security_error_ring_buffer_recorded', N'connectivity_ring_buffer_recorded')
+                             OR xf.event_data LIKE N'%Login failed%'
+                             OR xf.event_data LIKE N'%Login succeeded%'
+                             OR xf.event_data LIKE N'%18456%'
+                           )
+              ) AS xf
              CROSS APPLY (SELECT EventXmlDoc = TRY_CONVERT(xml, xf.event_data)) AS xd
              CROSS APPLY
              (
@@ -1640,6 +1805,7 @@ BEGIN TRY
              ) AS ev
              WHERE xd.EventXmlDoc IS NOT NULL
                AND (@StartTimeUtc IS NULL OR ev.EventTimeUtc >= @StartTimeUtc)
+               AND ev.EventTimeUtc <= @EndTimeUtc
                AND (
                         LOWER(ISNULL(ev.LoginFromEvent, N'')) = @LoginNameLower
                      OR (
@@ -1654,7 +1820,7 @@ BEGIN TRY
                         )
                      OR (
                             @LevelNorm = 'detailed'
-                        AND ev.EventXml LIKE N'%' + REPLACE(REPLACE(REPLACE(@LoginName, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'%'
+                        AND ev.EventXml LIKE N'%' + @LoginLike + N'%'
                         )
                    )
                AND (
@@ -1696,12 +1862,14 @@ BEGIN CATCH
     SET @EventsExamined = 0
 END CATCH
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'Extended Events', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'Extended Events', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- OS connectivity and security ring buffers                       --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @Notes = N''
@@ -1729,19 +1897,32 @@ BEGIN TRY
         TRY_CONVERT(int, rx.RecordXml.value('(//SPID)[1]', 'nvarchar(20)')),
         LEFT(CONVERT(nvarchar(2000), rb.record), 2000),
         rb.ring_buffer_type
-      FROM sys.dm_os_ring_buffers AS rb
+      FROM
+      (
+            SELECT
+                rb.ring_buffer_type,
+                rb.timestamp,
+                rb.record
+              FROM sys.dm_os_ring_buffers AS rb
+             WHERE rb.ring_buffer_type IN (N'RING_BUFFER_CONNECTIVITY', N'RING_BUFFER_SECURITY_ERROR')
+               AND CONVERT(nvarchar(max), rb.record) LIKE N'%' + @LoginLike + N'%'
+      ) AS rb
      CROSS APPLY (SELECT RecordXml = TRY_CONVERT(xml, rb.record)) AS rx
      CROSS APPLY (SELECT MsTicksNow = ms_ticks FROM sys.dm_os_sys_info) AS ts
-     WHERE rb.ring_buffer_type IN (N'RING_BUFFER_CONNECTIVITY', N'RING_BUFFER_SECURITY_ERROR')
-       AND rx.RecordXml IS NOT NULL
+     WHERE rx.RecordXml IS NOT NULL
        AND (
                 CONVERT(nvarchar(max), rb.record) LIKE N'%''' + REPLACE(@LoginName, N'''', N'''''') + N'''%'
              OR (
                     @LoginHasDomain = 0
                 AND CONVERT(nvarchar(max), rb.record) LIKE N'%\' + REPLACE(@LoginName, N'''', N'''''') + N'''%'
                 )
-             OR CONVERT(nvarchar(max), rb.record) LIKE N'%' + REPLACE(REPLACE(REPLACE(@LoginName, N'[', N'[[]'), N'%', N'[%]'), N'_', N'[_]') + N'%'
+             OR CONVERT(nvarchar(max), rb.record) LIKE N'%' + @LoginLike + N'%'
            )
+       AND (
+                @StartTime IS NULL
+             OR DATEADD(MINUTE, @UtcOffsetMinutes, DATEADD(SECOND, -1 * ((ts.MsTicksNow - rb.timestamp) / 1000), GETUTCDATE())) >= @StartTime
+           )
+       AND DATEADD(MINUTE, @UtcOffsetMinutes, DATEADD(SECOND, -1 * ((ts.MsTicksNow - rb.timestamp) / 1000), GETUTCDATE())) <= @EndTime
     SET @Notes = N'sys.dm_os_ring_buffers connectivity and security records that mention the login. VIEW SERVER STATE is required.'
 END TRY
 BEGIN CATCH
@@ -1750,17 +1931,26 @@ BEGIN CATCH
     SET @EventsExamined = 0
 END CATCH
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'OS Ring Buffers', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'OS Ring Buffers', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- Leftover .trc / .xel / .sqlaudit files in the log folder        --
 ---------------------------------------------------------------------
+SET @SourceStarted = SYSDATETIME()
 SET @EventsExamined = 0
 SET @MatchesBefore = (SELECT COUNT(*) FROM #Activity)
 SET @Notes = N''
 SET @Status = 'Scanned'
 SET @CanEnumerate = 0
+IF @IncludeOrphanedFiles = 0
+BEGIN
+    SET @Status = 'Skipped'
+    SET @Notes = N'Leftover .trc, .xel, and .sqlaudit files are not scanned unless @IncludeOrphanedFiles = 1.'
+END
+ELSE
+BEGIN
 IF ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 1
     SET @CanEnumerate = 1
 ELSE IF ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0) = 1
@@ -1793,18 +1983,21 @@ END
 ELSE
 BEGIN
     BEGIN TRY
-        INSERT INTO #DiskFiles (FileKind, FullFilePath)
-        SELECT N'trc', fs.full_filesystem_path
+        INSERT INTO #DiskFiles (FileKind, FullFilePath, LastWriteTime)
+        SELECT N'trc', fs.full_filesystem_path, fs.last_write_time
           FROM sys.dm_os_enumerate_filesystem(@LogDirectory, N'*.trc') AS fs
          WHERE fs.is_directory = 0
-        INSERT INTO #DiskFiles (FileKind, FullFilePath)
-        SELECT N'xel', fs.full_filesystem_path
+           AND (@StartTime IS NULL OR fs.last_write_time IS NULL OR fs.last_write_time >= @StartTime)
+        INSERT INTO #DiskFiles (FileKind, FullFilePath, LastWriteTime)
+        SELECT N'xel', fs.full_filesystem_path, fs.last_write_time
           FROM sys.dm_os_enumerate_filesystem(@LogDirectory, N'*.xel') AS fs
          WHERE fs.is_directory = 0
-        INSERT INTO #DiskFiles (FileKind, FullFilePath)
-        SELECT N'sqlaudit', fs.full_filesystem_path
+           AND (@StartTime IS NULL OR fs.last_write_time IS NULL OR fs.last_write_time >= @StartTime)
+        INSERT INTO #DiskFiles (FileKind, FullFilePath, LastWriteTime)
+        SELECT N'sqlaudit', fs.full_filesystem_path, fs.last_write_time
           FROM sys.dm_os_enumerate_filesystem(@LogDirectory, N'*.sqlaudit') AS fs
          WHERE fs.is_directory = 0
+           AND (@StartTime IS NULL OR fs.last_write_time IS NULL OR fs.last_write_time >= @StartTime)
     END TRY
     BEGIN CATCH
         SET @Status = 'Unavailable'
@@ -1872,6 +2065,7 @@ BEGIN
                   LEFT JOIN sys.trace_events AS te
                     ON te.trace_event_id = tr.EventClass
                  WHERE (@StartTime IS NULL OR COALESCE(tr.StartTime, tr.EndTime) >= @StartTime)
+                   AND COALESCE(tr.StartTime, tr.EndTime) <= @EndTime
                    AND (
                             LOWER(ISNULL(CONVERT(nvarchar(256), tr.LoginName), N'')) = @LoginNameLower
                          OR LOWER(ISNULL(CONVERT(nvarchar(256), tr.SessionLoginName), N'')) = @LoginNameLower
@@ -1916,7 +2110,24 @@ BEGIN
                     ev.SessionId,
                     LEFT(N'Leftover XE file. ' + ev.EventName + CASE WHEN ev.MessageText IS NOT NULL THEN N'; ' + ev.MessageText ELSE N'' END, 2000),
                     @CurrentFile
-                  FROM sys.fn_xe_file_target_read_file(@XePattern, NULL, NULL, NULL) AS xf
+                  FROM
+                  (
+                        SELECT
+                            xf.file_name,
+                            xf.object_name,
+                            xf.timestamp_utc,
+                            xf.event_data
+                          FROM sys.fn_xe_file_target_read_file(@XePattern, NULL, NULL, NULL) AS xf
+                         WHERE (@StartTimeUtc IS NULL OR xf.timestamp_utc >= @StartTimeUtc)
+                           AND (xf.timestamp_utc IS NULL OR xf.timestamp_utc <= @EndTimeUtc)
+                           AND xf.event_data LIKE N'%' + @LoginLike + N'%'
+                           AND (
+                                    @LevelNorm = 'detailed'
+                                 OR xf.object_name IN (N'login', N'logout', N'error_reported', N'security_error_ring_buffer_recorded', N'connectivity_ring_buffer_recorded')
+                                 OR xf.event_data LIKE N'%Login failed%'
+                                 OR xf.event_data LIKE N'%18456%'
+                               )
+                  ) AS xf
                  CROSS APPLY (SELECT EventXmlDoc = TRY_CONVERT(xml, xf.event_data)) AS xd
                  CROSS APPLY
                  (
@@ -1937,6 +2148,7 @@ BEGIN
                  ) AS ev
                  WHERE xd.EventXmlDoc IS NOT NULL
                    AND (@StartTimeUtc IS NULL OR ev.EventTimeUtc >= @StartTimeUtc)
+                   AND ev.EventTimeUtc <= @EndTimeUtc
                    AND (
                             LOWER(ISNULL(ev.LoginFromEvent, N'')) = @LoginNameLower
                          OR ev.EventXml LIKE N'%''' + REPLACE(@LoginName, N'''', N'''''') + N'''%'
@@ -1985,6 +2197,12 @@ BEGIN
                   LEFT JOIN (SELECT action_id, name = MIN(name) FROM sys.dm_audit_actions GROUP BY action_id) AS da
                     ON da.action_id = f.action_id
                  WHERE (@StartTimeUtc IS NULL OR f.event_time >= @StartTimeUtc)
+                   AND f.event_time <= @EndTimeUtc
+                   AND (
+                            CONVERT(nvarchar(256), f.server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                         OR CONVERT(nvarchar(256), f.session_server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                         OR CONVERT(nvarchar(256), f.target_server_principal_name) LIKE N'%' + @LoginLike + N'%'
+                       )
                    AND (
                             LOWER(ISNULL(CONVERT(nvarchar(256), f.server_principal_name), N'')) = @LoginNameLower
                          OR LOWER(ISNULL(CONVERT(nvarchar(256), f.session_server_principal_name), N'')) = @LoginNameLower
@@ -2006,9 +2224,11 @@ BEGIN
     ELSE
         SET @Notes = LEFT(N'Scanned leftover files in ' + @LogDirectory + N'. ' + @Notes, 1000)
 END
+END
 SET @MatchesAfter = (SELECT COUNT(*) FROM #Activity)
-INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, Notes)
-VALUES (N'Log Folder Files', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, NULLIF(@Notes, N''))
+SET @ElapsedSeconds = CONVERT(decimal(10, 3), CASE WHEN DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) < 0 THEN 0 ELSE DATEDIFF_BIG(MICROSECOND, @SourceStarted, SYSDATETIME()) / 1000000.0 END)
+INSERT INTO #Sources (Source, Status, EventsExamined, MatchCount, WindowStart, WindowEnd, ElapsedSeconds, Notes)
+VALUES (N'Log Folder Files', @Status, ISNULL(@EventsExamined, 0), @MatchesAfter - @MatchesBefore, @StartTime, @EndTime, @ElapsedSeconds, NULLIF(@Notes, N''))
 
 ---------------------------------------------------------------------
 -- Result sets                                                     --
@@ -2018,11 +2238,19 @@ PRINT 'SHOW LOGIN ACTIVITY'
 PRINT '==================='
 PRINT ' '
 PRINT 'Login: ' + @LoginName
-IF @Days IS NULL
-    PRINT 'Lookback: every retained event in the sources that were opened.'
+IF @StartTime IS NULL
+    PRINT 'Window start: every retained event'
+ELSE
+    PRINT 'Window start: ' + CONVERT(varchar(19), @StartTime, 120)
+PRINT 'Window end: ' + CONVERT(varchar(19), @EndTime, 120)
+IF @StartDate IS NULL AND @Days = 0
+    PRINT 'Lookback: every retained event (@Days = 0).'
+ELSE IF @StartDate IS NOT NULL
+    PRINT 'Lookback: explicit @StartDate / @EndDate window.'
 ELSE
     PRINT 'Lookback days: ' + CONVERT(varchar(11), @Days)
 PRINT 'Level: ' + @LevelNorm
+PRINT 'Include orphaned files: ' + CONVERT(varchar(1), @IncludeOrphanedFiles)
 PRINT ' '
 
 SELECT TOP (@RowLimit)
@@ -2040,6 +2268,11 @@ SELECT TOP (@RowLimit)
     EventTimeUtc,
     SourceFile
   FROM #Activity
+ WHERE EventTime IS NULL
+    OR (
+            (@StartTime IS NULL OR EventTime >= @StartTime)
+        AND EventTime <= @EndTime
+       )
  ORDER BY
     CASE WHEN EventTime IS NULL THEN 1 ELSE 0 END,
     EventTime DESC,
@@ -2050,6 +2283,9 @@ SELECT
     Status,
     EventsExamined,
     MatchCount,
+    WindowStart,
+    WindowEnd,
+    ElapsedSeconds,
     Notes
   FROM #Sources
  ORDER BY SourceID
