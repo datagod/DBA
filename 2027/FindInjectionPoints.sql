@@ -72,6 +72,13 @@ AS
 -- Author:       William McEvoy
 -- Reason:       Initial release.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.1
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Speed up scanning by buffering comment-strip and string-blanking output, and by
+--               padding parser text once instead of concatenating the full definition on every
+--               character or newline check. Detection rules are unchanged.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -85,8 +92,12 @@ DECLARE
     @Definition       nvarchar(max),
     @Clean            nvarchar(max),
     @CleanUpper       nvarchar(max),
+    @CleanUpperPad    nvarchar(max),
+    @CleanUpperPad10  nvarchar(max),
     @CodeOnly         nvarchar(max),
     @CodeUpper        nvarchar(max),
+    @CleanBuf         nvarchar(max),
+    @CodeBuf          nvarchar(max),
     @DefLen           int,
     @i                int,
     @ch               nchar(1),
@@ -278,6 +289,7 @@ BEGIN
     SET @Definition = REPLACE(REPLACE(REPLACE(@Definition, CHAR(13) + CHAR(10), CHAR(10)), CHAR(13), CHAR(10)), CHAR(9), N' ')
     SET @DefLen = CONVERT(int, DATALENGTH(@Definition) / 2)
     SET @Clean = N''
+    SET @CleanBuf = N''
     SET @i = 1
     SET @inString = 0
     SET @inBracket = 0
@@ -285,6 +297,7 @@ BEGIN
     SET @inLineComment = 0
     SET @inBlockComment = 0
 
+    -- Buffer comment-strip output so nvarchar(max) is not rebuilt on every character.
     WHILE @i <= @DefLen
     BEGIN
         SET @ch = SUBSTRING(@Definition, @i, 1)
@@ -292,78 +305,129 @@ BEGIN
 
         IF @inLineComment = 1
         BEGIN
-            IF @ch = CHAR(10) BEGIN SET @Clean += @ch SET @inLineComment = 0 END
-            ELSE SET @Clean += N' '
+            IF @ch = CHAR(10) BEGIN SET @CleanBuf += @ch SET @inLineComment = 0 END
+            ELSE SET @CleanBuf += N' '
             SET @i += 1
-            CONTINUE
         END
-        IF @inBlockComment = 1
+        ELSE IF @inBlockComment = 1
         BEGIN
-            IF @ch = N'*' AND @nxt = N'/' BEGIN SET @Clean += N'  ' SET @inBlockComment = 0 SET @i += 2 CONTINUE END
-            IF @ch = CHAR(10) SET @Clean += @ch ELSE SET @Clean += N' '
-            SET @i += 1
-            CONTINUE
+            IF @ch = N'*' AND @nxt = N'/'
+            BEGIN
+                SET @CleanBuf += N'  ' SET @inBlockComment = 0 SET @i += 2
+            END
+            ELSE
+            BEGIN
+                IF @ch = CHAR(10) SET @CleanBuf += @ch ELSE SET @CleanBuf += N' '
+                SET @i += 1
+            END
         END
-        IF @inString = 1
+        ELSE IF @inString = 1
         BEGIN
-            SET @Clean += @ch
+            SET @CleanBuf += @ch
             IF @ch = N''''
             BEGIN
-                IF @nxt = N'''' BEGIN SET @Clean += @nxt SET @i += 2 CONTINUE END
-                SET @inString = 0
+                IF @nxt = N'''' BEGIN SET @CleanBuf += @nxt SET @i += 2 END
+                ELSE BEGIN SET @inString = 0 SET @i += 1 END
             END
-            SET @i += 1
-            CONTINUE
+            ELSE SET @i += 1
         END
-        IF @inBracket = 1
+        ELSE IF @inBracket = 1
         BEGIN
-            SET @Clean += @ch
+            SET @CleanBuf += @ch
             IF @ch = N']' SET @inBracket = 0
             SET @i += 1
-            CONTINUE
         END
-        IF @inQuoteIdent = 1
+        ELSE IF @inQuoteIdent = 1
         BEGIN
-            SET @Clean += @ch
+            SET @CleanBuf += @ch
             IF @ch = N'"' SET @inQuoteIdent = 0
             SET @i += 1
-            CONTINUE
+        END
+        ELSE IF @ch = N'-' AND @nxt = N'-'
+        BEGIN
+            SET @CleanBuf += N'  ' SET @inLineComment = 1 SET @i += 2
+        END
+        ELSE IF @ch = N'/' AND @nxt = N'*'
+        BEGIN
+            SET @CleanBuf += N'  ' SET @inBlockComment = 1 SET @i += 2
+        END
+        ELSE IF @ch = N''''
+        BEGIN
+            SET @CleanBuf += @ch SET @inString = 1 SET @i += 1
+        END
+        ELSE IF @ch = N'['
+        BEGIN
+            SET @CleanBuf += @ch SET @inBracket = 1 SET @i += 1
+        END
+        ELSE IF @ch = N'"'
+        BEGIN
+            SET @CleanBuf += @ch SET @inQuoteIdent = 1 SET @i += 1
+        END
+        ELSE
+        BEGIN
+            SET @CleanBuf += @ch SET @i += 1
         END
 
-        IF @ch = N'-' AND @nxt = N'-' BEGIN SET @Clean += N'  ' SET @inLineComment = 1 SET @i += 2 CONTINUE END
-        IF @ch = N'/' AND @nxt = N'*' BEGIN SET @Clean += N'  ' SET @inBlockComment = 1 SET @i += 2 CONTINUE END
-        IF @ch = N'''' BEGIN SET @Clean += @ch SET @inString = 1 SET @i += 1 CONTINUE END
-        IF @ch = N'[' BEGIN SET @Clean += @ch SET @inBracket = 1 SET @i += 1 CONTINUE END
-        IF @ch = N'"' BEGIN SET @Clean += @ch SET @inQuoteIdent = 1 SET @i += 1 CONTINUE END
-        SET @Clean += @ch
-        SET @i += 1
+        IF DATALENGTH(@CleanBuf) >= 8000
+        BEGIN
+            SET @Clean += @CleanBuf
+            SET @CleanBuf = N''
+        END
     END
 
-    SET @CleanUpper = UPPER(@Clean)
-    SET @CodeOnly = @Clean
+    IF DATALENGTH(@CleanBuf) > 0
+        SET @Clean += @CleanBuf
+
+    -- Blank string contents with the same quote rules as the original STUFF pass,
+    -- again buffering output instead of rewriting the whole definition per character.
+    SET @CodeOnly = N''
+    SET @CodeBuf = N''
     SET @i = 1
     SET @inString = 0
     WHILE @i <= @DefLen
     BEGIN
-        SET @ch = SUBSTRING(@CodeOnly, @i, 1)
-        SET @nxt = CASE WHEN @i < @DefLen THEN SUBSTRING(@CodeOnly, @i + 1, 1) ELSE N'' END
+        SET @ch = SUBSTRING(@Clean, @i, 1)
+        SET @nxt = CASE WHEN @i < @DefLen THEN SUBSTRING(@Clean, @i + 1, 1) ELSE N'' END
         IF @inString = 1
         BEGIN
             IF @ch = N'''' AND @nxt = N''''
             BEGIN
-                SET @CodeOnly = STUFF(@CodeOnly, @i, 2, N'  ')
+                SET @CodeBuf += N'  '
                 SET @i += 2
-                CONTINUE
             END
-            IF @ch = N'''' SET @inString = 0
-            ELSE SET @CodeOnly = STUFF(@CodeOnly, @i, 1, N' ')
-            SET @i += 1
-            CONTINUE
+            ELSE IF @ch = N''''
+            BEGIN
+                SET @CodeBuf += @ch
+                SET @inString = 0
+                SET @i += 1
+            END
+            ELSE
+            BEGIN
+                SET @CodeBuf += N' '
+                SET @i += 1
+            END
         END
-        IF @ch = N'''' SET @inString = 1
-        SET @i += 1
+        ELSE
+        BEGIN
+            SET @CodeBuf += @ch
+            IF @ch = N'''' SET @inString = 1
+            SET @i += 1
+        END
+
+        IF DATALENGTH(@CodeBuf) >= 8000
+        BEGIN
+            SET @CodeOnly += @CodeBuf
+            SET @CodeBuf = N''
+        END
     END
+
+    IF DATALENGTH(@CodeBuf) > 0
+        SET @CodeOnly += @CodeBuf
+
+    SET @CleanUpper = UPPER(@Clean)
     SET @CodeUpper = UPPER(@CodeOnly)
+    SET @CleanUpperPad = @CleanUpper + N' '
+    SET @CleanUpperPad10 = @CleanUpper + N'          '
     DELETE FROM #Aliases
 
     DECLARE ParamCursor CURSOR LOCAL FAST_FORWARD FOR
@@ -378,7 +442,7 @@ BEGIN
             SET @AssignPos = CHARINDEX(UPPER(@ParamName), @CleanUpper, @SearchFrom)
             IF @AssignPos = 0 BREAK
             SET @PrevChar = CASE WHEN @AssignPos > 1 THEN SUBSTRING(@CleanUpper, @AssignPos - 1, 1) ELSE N' ' END
-            SET @AfterChar = SUBSTRING(@CleanUpper + N' ', @AssignPos + LEN(@ParamName), 1)
+            SET @AfterChar = SUBSTRING(@CleanUpperPad, @AssignPos + LEN(@ParamName), 1)
             IF @PrevChar NOT LIKE N'[A-Z0-9_@#]' AND @AfterChar NOT LIKE N'[A-Z0-9_@#]'
             BEGIN
                 SET @CursorPos = @AssignPos - 1
@@ -422,7 +486,7 @@ BEGIN
             SET @KeywordLen = 4
 
         SET @PrevChar = CASE WHEN @ExecPos > 1 THEN SUBSTRING(@CleanUpper, @ExecPos - 1, 1) ELSE N' ' END
-        SET @AfterChar = SUBSTRING(@CleanUpper + N' ', @ExecPos + @KeywordLen, 1)
+        SET @AfterChar = SUBSTRING(@CleanUpperPad, @ExecPos + @KeywordLen, 1)
         IF @PrevChar LIKE N'[A-Z0-9_@#]' OR @AfterChar LIKE N'[A-Z0-9_]'
         BEGIN
             SET @SearchFrom = @ExecPos + 1
@@ -548,22 +612,22 @@ BEGIN
                         SET @StmtEnd = @CursorPos + 1
                         WHILE @StmtEnd <= @DefLen AND SUBSTRING(@CleanUpper, @StmtEnd, 1) IN (N' ', CHAR(10)) SET @StmtEnd += 1
                         IF @StmtEnd <= @DefLen AND (
-                            SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'SET[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'IF[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'END[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXEC[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXEC(%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXECUTE[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXECUTE(%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'SELECT[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'INSERT[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'UPDATE[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'DELETE[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'RETURN[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'WHILE[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'BEGIN[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'DECLARE[^A-Z0-9_]%'
-                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'PRINT[^A-Z0-9_]%'
+                            SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'SET[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'IF[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'END[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXEC[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXEC(%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXECUTE[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXECUTE(%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'SELECT[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'INSERT[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'UPDATE[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'DELETE[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'RETURN[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'WHILE[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'BEGIN[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'DECLARE[^A-Z0-9_]%'
+                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'PRINT[^A-Z0-9_]%'
                         )
                             BREAK
                     END
@@ -596,7 +660,7 @@ BEGIN
                     SET @EqPos = CHARINDEX(UPPER(@SqlVar), @CleanUpper, @AssignPos)
                     IF @EqPos = 0 BREAK
                     SET @PrevChar = CASE WHEN @EqPos > 1 THEN SUBSTRING(@CleanUpper, @EqPos - 1, 1) ELSE N' ' END
-                    SET @AfterChar = SUBSTRING(@CleanUpper + N' ', @EqPos + LEN(@SqlVar), 1)
+                    SET @AfterChar = SUBSTRING(@CleanUpperPad, @EqPos + LEN(@SqlVar), 1)
                     IF @PrevChar NOT LIKE N'[A-Z0-9_@#]' AND @AfterChar NOT LIKE N'[A-Z0-9_@#(]'
                     BEGIN
                         SET @CursorPos = @EqPos + LEN(@SqlVar)
@@ -625,18 +689,18 @@ BEGIN
                                         SET @StmtEnd = @ArgEnd + 1
                                         WHILE @StmtEnd <= @DefLen AND SUBSTRING(@CleanUpper, @StmtEnd, 1) IN (N' ', CHAR(10)) SET @StmtEnd += 1
                                         IF @StmtEnd <= @DefLen AND (
-                                            SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'SET[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'IF[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'END[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXEC[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXEC(%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXECUTE[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'SELECT[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'DECLARE[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'INSERT[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'UPDATE[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'DELETE[^A-Z0-9_]%'
-                                            OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'RETURN[^A-Z0-9_]%'
+                                            SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'SET[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'IF[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'END[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXEC[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXEC(%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXECUTE[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'SELECT[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'DECLARE[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'INSERT[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'UPDATE[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'DELETE[^A-Z0-9_]%'
+                                            OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'RETURN[^A-Z0-9_]%'
                                         )
                                             BREAK
                                     END
@@ -669,7 +733,7 @@ BEGIN
                 SET @EqPos = CHARINDEX(UPPER(@SqlVar), @CleanUpper, @AssignPos)
                 IF @EqPos = 0 BREAK
                 SET @PrevChar = CASE WHEN @EqPos > 1 THEN SUBSTRING(@CleanUpper, @EqPos - 1, 1) ELSE N' ' END
-                SET @AfterChar = SUBSTRING(@CleanUpper + N' ', @EqPos + LEN(@SqlVar), 1)
+                SET @AfterChar = SUBSTRING(@CleanUpperPad, @EqPos + LEN(@SqlVar), 1)
                 IF @PrevChar NOT LIKE N'[A-Z0-9_@#]' AND @AfterChar NOT LIKE N'[A-Z0-9_@#(]'
                 BEGIN
                     SET @CursorPos = @EqPos + LEN(@SqlVar)
@@ -698,18 +762,18 @@ BEGIN
                                     SET @StmtEnd = @ArgEnd + 1
                                     WHILE @StmtEnd <= @DefLen AND SUBSTRING(@CleanUpper, @StmtEnd, 1) IN (N' ', CHAR(10)) SET @StmtEnd += 1
                                     IF @StmtEnd <= @DefLen AND (
-                                        SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'SET[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'IF[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'END[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXEC[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXEC(%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'EXECUTE[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'SELECT[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'DECLARE[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'INSERT[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'UPDATE[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'DELETE[^A-Z0-9_]%'
-                                        OR SUBSTRING(@CleanUpper + N'          ', @StmtEnd, 10) LIKE N'RETURN[^A-Z0-9_]%'
+                                        SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'SET[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'IF[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'END[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXEC[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXEC(%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'EXECUTE[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'SELECT[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'DECLARE[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'INSERT[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'UPDATE[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'DELETE[^A-Z0-9_]%'
+                                        OR SUBSTRING(@CleanUpperPad10, @StmtEnd, 10) LIKE N'RETURN[^A-Z0-9_]%'
                                     )
                                         BREAK
                                 END
