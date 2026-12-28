@@ -57,6 +57,11 @@ AS
 -- Author:       William McEvoy
 -- Reason:       Registered all 8 new 2027 procedures in the catalog.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.2
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.ShowLoginActivity.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -176,7 +181,12 @@ VALUES
      N'Creates, updates, disables, drops, or reports a database DDL trigger that blocks CREATE TABLE, ALTER TABLE, DROP TABLE, and table or table-column RENAME unless the login is a sysadmin.',
      N'@Database sysname = NULL, @Action varchar(20) = ''ENABLE'', @TriggerName sysname = N''trg_ProtectDatabaseDDL_Tables'', @PreviewOnly bit = 0',
      N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';',
-     N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.')
+     N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.'),
+    (10, N'dbo', N'ShowLoginActivity', N'Security',
+     N'Searches traces, audits, Extended Events, error logs, live sessions, login metadata, ring buffers, and leftover log-folder files for proof of logins for one login name. Lists time, login name, and source of each match.',
+     N'@LoginName sysname, @Days int = NULL, @Level varchar(20) = ''default'', @TopN int = 500, @MaxLogArchives int = 6',
+     N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';',
+     N'@LoginName is required. @Days = NULL keeps every retained event. @Level is default or detailed. Missing or unreadable sources are noted; the procedure still succeeds. Traces need ALTER TRACE, audit files need CONTROL SERVER on SQL Server 2019, and the error log needs EXECUTE on xp_readerrorlog.')
 ;
 
 INSERT INTO @Usage
@@ -213,7 +223,10 @@ VALUES
     (N'ProtectDatabaseDDL', 1, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';'),
     (N'ProtectDatabaseDDL', 2, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''STATUS'';'),
     (N'ProtectDatabaseDDL', 3, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''DISABLE'';'),
-    (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;')
+    (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;'),
+    (N'ShowLoginActivity', 1, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';'),
+    (N'ShowLoginActivity', 2, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 7;'),
+    (N'ShowLoginActivity', 3, N'EXEC dbo.ShowLoginActivity @LoginName = N''DOMAIN\SomeLogin'', @Days = 30, @Level = ''detailed'', @TopN = 200;')
 ;
 
 DECLARE @Matches TABLE
