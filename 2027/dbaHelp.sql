@@ -52,6 +52,11 @@ AS
 -- Author:       William McEvoy
 -- Reason:       Initial release.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.1
+-- Date Revised: December 27, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered all 8 new 2027 procedures in the catalog.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -127,13 +132,51 @@ INSERT INTO @Catalog
     SortOrder, SchemaName, ProcedureName, Category, Description, Parameters, HowToCall, Notes
 )
 VALUES
-    -- 2027 catalog: add one VALUES row per new procedure. Keep SortOrder unique; dbaHelp stays 1.
     (1, N'dbo', N'dbaHelp', N'Help',
      N'Lists 2027 advanced procedures, explains what each is for, and shows how to call them.',
      N'@ProcedureName sysname = NULL, @Search nvarchar(100) = NULL',
      N'EXEC dbo.dbaHelp;',
-     N'Pass @ProcedureName for full details and live sys.parameters metadata. Pass @Search to filter by keyword across name, category, or description.')
-    --,(2, N'dbo', N'NextProcedure', N'Category', N'Description of what the procedure is for.', N'@Param type = default', N'EXEC dbo.NextProcedure;', N'Optional notes.')
+     N'Pass @ProcedureName for full details and live sys.parameters metadata. Pass @Search to filter by keyword across name, category, or description.'),
+    (2, N'dbo', N'AnalyzeQueryStore', N'Performance',
+     N'Analyzes Query Store on a target database for the past @Days. Default level returns configuration, totals, top queries, waits, and multi-plan or regressed queries. Detailed adds per-plan metrics, plan regression, wait detail, and a workload trend.',
+     N'@Database sysname, @Days int = 7, @Level varchar(20) = ''default'', @TopN int = 25',
+     N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'';',
+     N'@Database is required. Query Store must be enabled and READ_WRITE or READ_ONLY. @Days must be 1 or greater. @Level is default or detailed. @TopN defaults to 25 and is capped at 500. Duration, CPU, and wait times are reported in seconds.'),
+    (3, N'dbo', N'FindInjectionPoints', N'Security',
+     N'Scans stored procedures in a target database for injectable dynamic SQL. Reports EXEC/EXECUTE concatenations and unparameterized sp_executesql calls, ranks each finding, and recommends parameterized sp_executesql.',
+     N'@Database sysname = NULL, @SchemaName sysname = NULL, @ProcedureName sysname = NULL, @MinCriticality varchar(20) = NULL',
+     N'EXEC dbo.FindInjectionPoints;',
+     N'@Database defaults to the current database. @MinCriticality is Critical, High, Medium, Low, or NULL. Does not rewrite code; use dbo.FixInjectionPoints for that. Needs access to the target database and readable procedure definitions.'),
+    (4, N'dbo', N'FixInjectionPoints', N'Security',
+     N'Rewrites one stored procedure so concatenated EXEC/EXECUTE dynamic SQL becomes sys.sp_executesql with named parameters. Identifier concatenations are wrapped with QUOTENAME. Previews by default.',
+     N'@Database sysname = NULL, @ProcedureName sysname, @SchemaName sysname = N''dbo'', @Execute bit = 0',
+     N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''YourProcedure'';',
+     N'@ProcedureName is required. @Database defaults to the current database. @SchemaName defaults to dbo. @Execute = 0 previews; @Execute = 1 applies CREATE OR ALTER. Review ManualReviewNotes before applying. Does not scan a whole database.'),
+    (5, N'dbo', N'FindAudits', N'Audit',
+     N'Lists configured SQL Server Audits and available .sqlaudit files. Result set 1 covers server audits, file-target settings, status, and linked specifications. Result set 2 enumerates .sqlaudit files on disk.',
+     N'@AuditPath nvarchar(4000) = NULL, @IncludeDisabled bit = 1',
+     N'EXEC dbo.FindAudits;',
+     N'Does not read audit records; use dbo.ExamineAudits for that. VIEW SERVER SECURITY STATE is needed for audit status. VIEW SERVER STATE is needed to enumerate folders. @IncludeDisabled defaults to 1. @AuditPath adds an extra folder to scan.'),
+    (6, N'dbo', N'ExamineAudits', N'Audit',
+     N'Summarizes or lists records from a SQL Server audit file, folder, or wildcard path. Default level returns an overview plus action, principal, and object summaries. Detailed level returns chronological audit records.',
+     N'@AuditFilePath nvarchar(4000), @Level varchar(20) = ''default'', @Days int = NULL, @ActionId varchar(10) = NULL, @PrincipalName sysname = NULL, @DatabaseName sysname = NULL, @FailedOnly bit = 0, @TopN int = 500',
+     N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits\*.sqlaudit'';',
+     N'@AuditFilePath is required. A folder path is treated as that folder plus *.sqlaudit. SQL Server 2019 needs CONTROL SERVER; SQL Server 2022 and later need VIEW SERVER SECURITY AUDIT. @Days filters against UTC. @TopN defaults to 500; 0 returns every matching row.'),
+    (7, N'dbo', N'ShowBlackBox', N'Trace',
+     N'Dumps the SQL Server default trace and any active black-box or file traces from sys.traces. Default level returns metadata, an event/category summary, and recent key events. Detailed level returns a verbose event dump.',
+     N'@TraceId int = NULL, @TraceFilePath nvarchar(4000) = NULL, @Level varchar(20) = ''default'', @Hours int = 24, @EventCategory nvarchar(128) = NULL, @DatabaseName sysname = NULL, @LoginName sysname = NULL, @TopN int = 500',
+     N'EXEC dbo.ShowBlackBox;',
+     N'Requires ALTER TRACE. @Hours defaults to 24; NULL keeps every event in the opened rollover files. @TopN defaults to 500; 0 returns every matching row. Duration and CPU are reported in seconds. This is not the Performance Tuning Framework trace.'),
+    (8, N'dbo', N'FindSuspiciousActivity', N'Security',
+     N'Scans the SQL Server error log, default / black-box traces, and enabled server file audits for login bursts, privilege changes, audit or trace tampering, and other security-relevant activity in the last @Hours.',
+     N'@Hours int = 24, @FailedLoginThreshold int = 10, @LoginBurstThreshold int = 500, @Level varchar(20) = ''default'', @IncludeErrorLog bit = 1, @IncludeBlackBox bit = 1, @IncludeAudits bit = 1, @MaxLogArchives int = 3',
+     N'EXEC dbo.FindSuspiciousActivity;',
+     N'Missing or unreadable sources are noted; the procedure still succeeds. Error log needs EXECUTE on xp_readerrorlog, traces need ALTER TRACE, and audit files need CONTROL SERVER on SQL Server 2019. @Level is default or detailed. @Hours must be 1 or greater.'),
+    (9, N'dbo', N'ProtectDatabaseDDL', N'Security',
+     N'Creates, updates, disables, drops, or reports a database DDL trigger that blocks CREATE TABLE, ALTER TABLE, DROP TABLE, and table or table-column RENAME unless the login is a sysadmin.',
+     N'@Database sysname = NULL, @Action varchar(20) = ''ENABLE'', @TriggerName sysname = N''trg_ProtectDatabaseDDL_Tables'', @PreviewOnly bit = 0',
+     N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';',
+     N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.')
 ;
 
 INSERT INTO @Usage
@@ -141,11 +184,36 @@ INSERT INTO @Usage
     ProcedureName, ExampleOrder, ExampleCall
 )
 VALUES
-    -- 2027 usage examples: add one or more EXEC rows per procedure. Keep ExampleOrder unique per name.
     (N'dbaHelp', 1, N'EXEC dbo.dbaHelp;'),
     (N'dbaHelp', 2, N'EXEC dbo.dbaHelp @ProcedureName = N''dbaHelp'';'),
-    (N'dbaHelp', 3, N'EXEC dbo.dbaHelp @Search = N''help'';')
-    --,(N'NextProcedure', 1, N'EXEC dbo.NextProcedure;')
+    (N'dbaHelp', 3, N'EXEC dbo.dbaHelp @Search = N''help'';'),
+    (N'AnalyzeQueryStore', 1, N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'', @Days = 7, @Level = ''default'';'),
+    (N'AnalyzeQueryStore', 2, N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'', @Days = 7, @Level = ''detailed'', @TopN = 25;'),
+    (N'FindInjectionPoints', 1, N'EXEC dbo.FindInjectionPoints;'),
+    (N'FindInjectionPoints', 2, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'';'),
+    (N'FindInjectionPoints', 3, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'', @SchemaName = N''dbo'', @ProcedureName = N''YourProcedure'';'),
+    (N'FindInjectionPoints', 4, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'', @MinCriticality = N''High'';'),
+    (N'FixInjectionPoints', 1, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''YourProcedure'';'),
+    (N'FixInjectionPoints', 2, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''dbo.YourProcedure'';'),
+    (N'FixInjectionPoints', 3, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @SchemaName = N''dbo'', @ProcedureName = N''YourProcedure'', @Execute = 0;'),
+    (N'FixInjectionPoints', 4, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''YourProcedure'', @Execute = 1;'),
+    (N'FindAudits', 1, N'EXEC dbo.FindAudits;'),
+    (N'FindAudits', 2, N'EXEC dbo.FindAudits @IncludeDisabled = 0;'),
+    (N'FindAudits', 3, N'EXEC dbo.FindAudits @AuditPath = N''C:\Audits'';'),
+    (N'ExamineAudits', 1, N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits\*.sqlaudit'';'),
+    (N'ExamineAudits', 2, N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits'', @Days = 7;'),
+    (N'ExamineAudits', 3, N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits\LoginAudit.sqlaudit'', @Level = ''detailed'', @FailedOnly = 1, @TopN = 200;'),
+    (N'ShowBlackBox', 1, N'EXEC dbo.ShowBlackBox;'),
+    (N'ShowBlackBox', 2, N'EXEC dbo.ShowBlackBox @Level = ''detailed'', @Hours = 48, @TopN = 200;'),
+    (N'ShowBlackBox', 3, N'EXEC dbo.ShowBlackBox @TraceId = 1, @EventCategory = N''Security Audit'', @LoginName = N''sa'';'),
+    (N'ShowBlackBox', 4, N'EXEC dbo.ShowBlackBox @TraceFilePath = N''C:\Temp\blackbox.trc'', @Hours = NULL, @Level = ''detailed'';'),
+    (N'FindSuspiciousActivity', 1, N'EXEC dbo.FindSuspiciousActivity;'),
+    (N'FindSuspiciousActivity', 2, N'EXEC dbo.FindSuspiciousActivity @Hours = 48, @Level = ''detailed'';'),
+    (N'FindSuspiciousActivity', 3, N'EXEC dbo.FindSuspiciousActivity @Hours = 24, @FailedLoginThreshold = 10, @LoginBurstThreshold = 500;'),
+    (N'ProtectDatabaseDDL', 1, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';'),
+    (N'ProtectDatabaseDDL', 2, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''STATUS'';'),
+    (N'ProtectDatabaseDDL', 3, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''DISABLE'';'),
+    (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;')
 ;
 
 DECLARE @Matches TABLE
