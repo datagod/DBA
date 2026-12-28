@@ -14,3 +14,4 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.FindSuspiciousActivity` | `FindSuspiciousActivity.sql` | Scans the error log, default / black-box traces, and server file audits for suspicious activity. |
 | `dbo.ProtectDatabaseDDL` | `ProtectDatabaseDDL.sql` | Manages a database DDL trigger that blocks table changes unless the login is a sysadmin. |
 | `dbo.DefineExtendedEvent` | `DefineExtendedEvent.sql` | Generates T-SQL for an Extended Events session that captures SQL statements, logins, and logouts. Optional login filter. Does not execute the generated session DDL. |
+| `dbo.ShowLoginActivity` | `ShowLoginActivity.sql` | Searches traces, audits, Extended Events, error logs, live sessions, and login metadata for proof of logins for one login name. |
