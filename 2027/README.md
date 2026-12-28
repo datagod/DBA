@@ -13,3 +13,4 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.ShowBlackBox` | `ShowBlackBox.sql` | Dumps the default trace and other active file traces from `sys.traces`. |
 | `dbo.FindSuspiciousActivity` | `FindSuspiciousActivity.sql` | Scans the error log, default / black-box traces, and server file audits for suspicious activity. |
 | `dbo.ProtectDatabaseDDL` | `ProtectDatabaseDDL.sql` | Manages a database DDL trigger that blocks table changes unless the login is a sysadmin. |
+| `dbo.DefineExtendedEvent` | `DefineExtendedEvent.sql` | Generates T-SQL for an Extended Events session that captures SQL statements, logins, and logouts. Optional login filter. Does not execute the generated session DDL. |
