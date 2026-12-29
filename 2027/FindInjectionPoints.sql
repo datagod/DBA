@@ -20,13 +20,12 @@
   counts as concatenation. Comments are stripped before matching so commented-out
   code is ignored. Procedures with no input parameters are not loaded. The
   initial load keeps only candidate procedures that have input parameters and
-  could contain a reportable EXEC/EXECUTE or sp_executesql form. A candidate is
-  skipped before parsing when the definition has no '+', CONCAT, QUOTENAME,
-  REPLACE, CAST, or CONVERT. Comment stripping is skipped when the definition
-  has no comments, string blanking is skipped when there are no quotes, and the
-  alias scan is skipped when there is no '='. Progress messages are sent with
-  RAISERROR ... WITH NOWAIT so they appear immediately in the client Messages
-  tab. Pass @ShowProgress = 0 to suppress them.
+  could contain a reportable EXEC/EXECUTE or sp_executesql form. A definition is
+  imported only when EXEC or EXECUTE is followed by '(' or '@', allowing spaces,
+  tabs, newlines, and comments in between, or when the definition contains
+  sp_executesql. Ordinary EXEC calls of other procedures are not imported.
+  Progress messages are sent with RAISERROR ... WITH NOWAIT so they appear
+  immediately in the client Messages tab. Pass @ShowProgress = 0 to suppress them.
 
   Criticality
     Critical  EXEC/EXECUTE of concatenated SQL, and a string input parameter
@@ -114,8 +113,9 @@ AS
 --               definitions are loaded. Drop findings that do not match an input parameter,
 --               including static dynamic SQL and concatenations of unrelated local variables.
 --               Existing parameters, result columns, and @ShowProgress behavior stay the same.
---               Later checks skip parsing, comment stripping, string blanking, and alias
---               scanning when those steps cannot produce a finding. Findings stay the same.
+--               Import a definition only when it contains sp_executesql or EXEC/EXECUTE
+--               followed by '(' or '@' after whitespace or comments. Ordinary procedure
+--               calls are not imported. Findings stay the same.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
@@ -292,8 +292,16 @@ IF OBJECT_ID(N'tempdb..#Findings') IS NOT NULL DROP TABLE #Findings
 IF OBJECT_ID(N'tempdb..#Aliases') IS NOT NULL DROP TABLE #Aliases
 IF OBJECT_ID(N'tempdb..#AssignCache') IS NOT NULL DROP TABLE #AssignCache
 IF OBJECT_ID(N'tempdb..#ScanCache') IS NOT NULL DROP TABLE #ScanCache
+IF OBJECT_ID(N'tempdb..#LoadBuf') IS NOT NULL DROP TABLE #LoadBuf
 
 CREATE TABLE #Procs
+(
+    ObjectId       int            NOT NULL PRIMARY KEY,
+    SchemaName     sysname        NOT NULL,
+    ProcedureName  sysname        NOT NULL,
+    Definition     nvarchar(max)  NULL
+)
+CREATE TABLE #LoadBuf
 (
     ObjectId       int            NOT NULL PRIMARY KEY,
     SchemaName     sysname        NOT NULL,
@@ -353,15 +361,15 @@ WHERE p.is_ms_shipped = 0
   AND (@ProcedureName IS NULL OR p.name = @ProcedureName)'
 EXEC sys.sp_executesql @Sql, N'@SchemaName sysname, @ProcedureName sysname, @ProcTotal int OUTPUT', @SchemaName = @SchemaName, @ProcedureName = @ProcedureName, @ProcTotal = @ProcTotal OUTPUT
 
--- Conservative load filter: skip procedures with no input parameters before
--- definitions are imported, then keep a remaining procedure unless it clearly
--- cannot contain a reportable form. SP_EXECUTESQL is always kept. EXEC/EXECUTE
--- is kept when whitespace-stripped text has EXEC( / EXECUTE( / EXEC@ / EXECUTE@,
--- or when a comment marker is present and could sit between the keyword and
--- '(' or '@'. CASE keeps the whitespace strip off procedures that are already
--- kept or skipped. The later prefilter still applies the precise token check.
+-- Import a definition only when it contains a reportable dynamic SQL form.
+-- Procedures with no input parameters are excluded first. A cheap LIKE keeps
+-- only definitions that mention EXEC or sp_executesql. The precise check then
+-- looks at the short window after each EXEC/EXECUTE: spaces, tabs, newlines,
+-- and comments may sit between the keyword and '(' or '@'. EXEC @rc = proc is
+-- a procedure call, not dynamic SQL, and is not imported. No whole-definition
+-- UPPER or REPLACE is used for this filter.
 SET @Sql = N'
-INSERT INTO #Procs (ObjectId, SchemaName, ProcedureName, Definition)
+INSERT INTO #LoadBuf (ObjectId, SchemaName, ProcedureName, Definition)
 SELECT p.object_id, s.name, p.name, m.definition
 FROM ' + @QuotedDatabase + N'.sys.procedures AS p
 INNER JOIN ' + @QuotedDatabase + N'.sys.schemas AS s ON s.schema_id = p.schema_id
@@ -375,17 +383,98 @@ WHERE p.is_ms_shipped = 0
         WHERE par.object_id = p.object_id
           AND par.parameter_id > 0
           AND par.is_output = 0)
-  AND CASE
-        WHEN UPPER(m.definition) LIKE N''%SP_EXECUTESQL%'' THEN 1
-        WHEN CHARINDEX(N''EXEC'', UPPER(m.definition)) = 0 THEN 0
-        WHEN CHARINDEX(N''--'', m.definition) > 0 OR CHARINDEX(N''/*'', m.definition) > 0 THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXEC(%'' THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXECUTE(%'' THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXEC@%'' THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXECUTE@%'' THEN 1
-        ELSE 0
-      END = 1'
+  AND (m.definition LIKE N''%EXEC%'' OR m.definition LIKE N''%SP_EXECUTESQL%'')'
 EXEC sys.sp_executesql @Sql, N'@SchemaName sysname, @ProcedureName sysname', @SchemaName = @SchemaName, @ProcedureName = @ProcedureName
+
+DECLARE LoadCursor CURSOR LOCAL FAST_FORWARD FOR
+SELECT ObjectId, SchemaName, ProcedureName, Definition FROM #LoadBuf
+OPEN LoadCursor
+FETCH NEXT FROM LoadCursor INTO @ObjectId, @Schema, @Proc, @Definition
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @MaybeDynamic = 0
+    IF @Definition IS NOT NULL AND CHARINDEX(N'SP_EXECUTESQL', @Definition) > 0
+        SET @MaybeDynamic = 1
+    ELSE IF @Definition IS NOT NULL AND CHARINDEX(N'EXEC', @Definition) > 0
+    BEGIN
+        SET @DefLen = CONVERT(int, DATALENGTH(@Definition) / 2)
+        SET @SearchFrom = 1
+        SET @NextExec = 0
+        SET @NextExecute = 0
+        SET @NoExec = 0
+        SET @NoExecute = 0
+        WHILE @MaybeDynamic = 0 AND @SearchFrom <= @DefLen
+        BEGIN
+            IF @NoExec = 0 AND (@NextExec = 0 OR @NextExec < @SearchFrom)
+            BEGIN
+                SET @NextExec = CHARINDEX(N'EXEC', @Definition, @SearchFrom)
+                IF @NextExec = 0 SET @NoExec = 1
+            END
+            IF @NoExecute = 0 AND (@NextExecute = 0 OR @NextExecute < @SearchFrom)
+            BEGIN
+                SET @NextExecute = CHARINDEX(N'EXECUTE', @Definition, @SearchFrom)
+                IF @NextExecute = 0 SET @NoExecute = 1
+            END
+            SET @ExecPos = CASE WHEN @NoExec = 1 THEN 0 ELSE @NextExec END
+            SET @ExecutePos = CASE WHEN @NoExecute = 1 THEN 0 ELSE @NextExecute END
+            IF @ExecPos = 0 AND @ExecutePos = 0 BREAK
+            IF @ExecutePos > 0 AND (@ExecPos = 0 OR @ExecutePos <= @ExecPos)
+            BEGIN
+                SET @ExecPos = @ExecutePos
+                SET @KeywordLen = 7
+            END
+            ELSE
+                SET @KeywordLen = 4
+            SET @PrevChar = CASE WHEN @ExecPos > 1 THEN SUBSTRING(@Definition, @ExecPos - 1, 1) ELSE N' ' END
+            SET @AfterChar = CASE WHEN @ExecPos + @KeywordLen <= @DefLen THEN SUBSTRING(@Definition, @ExecPos + @KeywordLen, 1) ELSE N' ' END
+            IF @PrevChar LIKE N'[A-Z0-9_@#]' OR @AfterChar LIKE N'[A-Z0-9_]'
+            BEGIN
+                SET @SearchFrom = @ExecPos + 1
+                CONTINUE
+            END
+            SET @CursorPos = @ExecPos + @KeywordLen
+            WHILE @CursorPos <= @DefLen
+            BEGIN
+                SET @ch = SUBSTRING(@Definition, @CursorPos, 1)
+                SET @nxt = CASE WHEN @CursorPos < @DefLen THEN SUBSTRING(@Definition, @CursorPos + 1, 1) ELSE N'' END
+                IF @ch IN (N' ', CHAR(9), CHAR(10), CHAR(13))
+                    SET @CursorPos += 1
+                ELSE IF @ch = N'-' AND @nxt = N'-'
+                BEGIN
+                    SET @NlPos = CHARINDEX(CHAR(10), @Definition, @CursorPos + 2)
+                    IF @NlPos = 0 SET @CursorPos = @DefLen + 1 ELSE SET @CursorPos = @NlPos + 1
+                END
+                ELSE IF @ch = N'/' AND @nxt = N'*'
+                BEGIN
+                    SET @ClosePos = CHARINDEX(N'*/', @Definition, @CursorPos + 2)
+                    IF @ClosePos = 0 SET @CursorPos = @DefLen + 1 ELSE SET @CursorPos = @ClosePos + 2
+                END
+                ELSE BREAK
+            END
+            IF @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) = N'('
+                SET @MaybeDynamic = 1
+            ELSE IF @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) = N'@'
+            BEGIN
+                SET @CursorPos += 1
+                WHILE @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) LIKE N'[A-Z0-9_@#]' SET @CursorPos += 1
+                WHILE @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) IN (N' ', CHAR(9), CHAR(10), CHAR(13)) SET @CursorPos += 1
+                IF @CursorPos > @DefLen OR SUBSTRING(@Definition, @CursorPos, 1) <> N'='
+                    SET @MaybeDynamic = 1
+                ELSE
+                    SET @SearchFrom = @ExecPos + @KeywordLen
+            END
+            ELSE
+                SET @SearchFrom = @ExecPos + @KeywordLen
+        END
+    END
+    IF @MaybeDynamic = 1
+        INSERT INTO #Procs (ObjectId, SchemaName, ProcedureName, Definition)
+        VALUES (@ObjectId, @Schema, @Proc, @Definition)
+    FETCH NEXT FROM LoadCursor INTO @ObjectId, @Schema, @Proc, @Definition
+END
+CLOSE LoadCursor
+DEALLOCATE LoadCursor
+DROP TABLE #LoadBuf
 
 SET @Sql = N'
 INSERT INTO #Params (ObjectId, ParamName, TypeName, IsStringType)
@@ -427,13 +516,6 @@ BEGIN
     IF @Definition IS NULL OR LEN(@Definition) = 0
         GOTO NextProc
     IF NOT EXISTS (SELECT 1 FROM #Params WHERE ObjectId = @ObjectId)
-        GOTO NextProc
-    IF CHARINDEX(N'+', @Definition) = 0
-       AND CHARINDEX(N'CONCAT', UPPER(@Definition)) = 0
-       AND CHARINDEX(N'QUOTENAME', UPPER(@Definition)) = 0
-       AND CHARINDEX(N'REPLACE', UPPER(@Definition)) = 0
-       AND CHARINDEX(N'CAST', UPPER(@Definition)) = 0
-       AND CHARINDEX(N'CONVERT', UPPER(@Definition)) = 0
         GOTO NextProc
 
     SET @Definition = REPLACE(REPLACE(REPLACE(@Definition, CHAR(13) + CHAR(10), CHAR(10)), CHAR(13), CHAR(10)), CHAR(9), N' ')
@@ -517,11 +599,6 @@ BEGIN
     -- Span scanner: jump to the next quote, bracket, quoted identifier, or comment
     -- marker and copy or blank whole regions. Marker searches are cached so a
     -- missing token is not rescanned from every later position.
-    IF CHARINDEX(N'--', @Definition) = 0 AND CHARINDEX(N'/*', @Definition) = 0
-    BEGIN
-        SET @Clean = @Definition
-        GOTO AfterClean
-    END
     SET @Clean = N''
     SET @CleanBuf = N''
     SET @i = 1
@@ -705,13 +782,7 @@ BEGIN
     END
     IF DATALENGTH(@CleanBuf) > 0 SET @Clean += @CleanBuf
 
-AfterClean:
     -- Blank string contents with the same quote rules as v1.1, jumping from quote to quote.
-    IF CHARINDEX(N'''', @Clean) = 0
-    BEGIN
-        SET @CodeOnly = @Clean
-        GOTO AfterCode
-    END
     SET @CodeOnly = N''
     SET @CodeBuf = N''
     SET @i = 1
@@ -774,7 +845,6 @@ AfterClean:
     END
     IF DATALENGTH(@CodeBuf) > 0 SET @CodeOnly += @CodeBuf
 
-AfterCode:
     SET @CleanUpper = UPPER(@Clean)
     SET @CodeUpper = UPPER(@CodeOnly)
     SET @CleanUpperPad = @CleanUpper + N' '
@@ -785,7 +855,7 @@ AfterCode:
     SELECT ParamName, TypeName, IsStringType FROM #Params WHERE ObjectId = @ObjectId
     OPEN ParamCursor
     FETCH NEXT FROM ParamCursor INTO @ParamName, @ParamType, @IsStringParam
-    WHILE @@FETCH_STATUS = 0 AND CHARINDEX(N'=', @CleanUpper) > 0
+    WHILE @@FETCH_STATUS = 0
     BEGIN
         SET @SearchFrom = 1
         WHILE @SearchFrom <= LEN(@CleanUpper)
