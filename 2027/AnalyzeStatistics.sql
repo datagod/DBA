@@ -5,34 +5,23 @@
   Requires SQL Server 2019 (15.x) or later on the instance.
 
   Deploy to the tool database, then execute:
-    EXEC dbo.AnalyzeStatistics
-         @Database = N'YourDatabase'
-
-    EXEC dbo.AnalyzeStatistics
-         @Database   = N'YourDatabase',
-         @SchemaName = N'dbo',
-         @TableName  = N'Orders',
-         @Level      = 'detailed'
-
-    EXEC dbo.AnalyzeStatistics
-         @Database      = N'YourDatabase',
-         @ProcedureName = N'dbo.SlowReport',
-         @Days          = 7
-
-    EXEC dbo.AnalyzeStatistics
-         @Database = N'YourDatabase',
-         @QueryId  = 42,
-         @Level    = 'detailed'
+    EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase';
+    EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @SchemaName = N'dbo', @TableName = N'Orders', @Level = 'detailed';
+    EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @ProcedureName = N'dbo.SlowReport', @Days = 7;
+    EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @QuerySource = 'plancache';
+    EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @QueryId = 42, @Level = 'detailed';
 
   Read-only diagnostic for optimizer statistics on a busy database. Points at
   statistics most likely to make a report flip from minutes to hours after a
   batch stats update: stale or fast-changing stats, auto-update threshold
-  pressure, low sample rates, NORECOMPUTE, ascending keys beyond the last
-  histogram step, histogram skew, and Query Store plan flips. Recommends a
-  ready-to-run UPDATE STATISTICS statement where appropriate. Does not execute
-  any changes and does not scan table data except optional single-row index
-  seeks for ascending-key confirmation.
-  Duration values from Query Store are reported in seconds.
+  pressure, low sample rates, NORECOMPUTE, confirmed ascending keys beyond the
+  last histogram step, histogram skew, and expensive or flipping queries.
+  @QuerySource = 'auto' uses Query Store when it is readable and otherwise
+  falls back to the plan cache. The plan cache only covers plans currently
+  cached. Recommends a ready-to-run UPDATE STATISTICS statement where
+  appropriate. Does not execute any changes and does not scan table data
+  except optional single-row index seeks for ascending-key confirmation.
+  Duration values are reported in seconds.
 */
 
 SET ANSI_NULLS ON
@@ -57,6 +46,7 @@ CREATE PROCEDURE dbo.AnalyzeStatistics
     @TableName          sysname     = NULL,
     @ProcedureName      sysname     = NULL,
     @QueryId            bigint      = NULL,
+    @QuerySource        varchar(20) = 'auto',
     @Days               int         = 7,
     @Level              varchar(20) = 'default',
     @TopN               int         = 50,
@@ -67,17 +57,20 @@ AS
 -- Date Created: December 29, 2026
 -- Author:       William McEvoy
 -- Description:  Read-only statistics diagnostic for a target database. Reports database settings,
---               stale or fast-changing statistics, sample-rate problems, ascending-key drift,
---               histogram skew, and Query Store plan flips tied to those tables. Default level
---               returns settings, a summary, ranked findings with UPDATE STATISTICS text, and
---               Query Store connections. Detailed adds the statistics inventory, ascending-key
+--               stale or fast-changing statistics, sample-rate problems, confirmed ascending-key
+--               drift, histogram skew, and expensive or flipping queries tied to those tables.
+--               Query analysis uses Query Store when available and otherwise the plan cache.
+--               Default level returns settings, a summary, ranked findings with UPDATE STATISTICS
+--               text, and query connections. Detailed adds the statistics inventory, ascending-key
 --               checks, and histogram skew detail. Requires SQL Server 2019+. Does not update
 --               statistics or change database settings.
 ---------------------------------------------------------------------------------------------------
 -- Version:      1.0
 -- Date Revised: December 29, 2026
 -- Author:       William McEvoy
--- Reason:       Initial release.
+-- Reason:       Initial release. Query analysis falls back to the plan cache when Query Store is
+--               off or unreadable. Ascending-key findings require a confirmed current max beyond
+--               the last histogram step.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
@@ -96,6 +89,8 @@ DECLARE
     @IsQueryStoreOn          bit,
     @QueryStoreReadable      bit,
     @QueryStoreState         nvarchar(60),
+    @QuerySourceNorm         varchar(20),
+    @ActiveQuerySource       varchar(20),
     @LevelNorm               varchar(20),
     @Sql                     nvarchar(max),
     @ProcSchema              sysname,
@@ -207,6 +202,15 @@ IF @TopN > 500
     SET @TopN = 500
 IF @CheckAscendingKey IS NULL
     SET @CheckAscendingKey = 1
+SET @QuerySourceNorm = LOWER(LTRIM(RTRIM(ISNULL(@QuerySource, 'auto'))))
+IF @QuerySourceNorm NOT IN ('auto', 'querystore', 'plancache', 'none')
+BEGIN
+    RAISERROR('@QuerySource must be ''auto'', ''querystore'', ''plancache'', or ''none''.', 16, 1)
+    SET LOCK_TIMEOUT -1
+    SET DEADLOCK_PRIORITY NORMAL
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+    RETURN
+END
 IF @SchemaName IS NOT NULL
 BEGIN
     SET @SchemaName = REPLACE(REPLACE(LTRIM(RTRIM(@SchemaName)), N'[', N''), N']', N'')
@@ -256,6 +260,7 @@ SET @HistogramReadable = 0
 SET @HistogramError    = NULL
 SET @QueryStoreReadable = 0
 SET @QueryStoreState    = N'OFF'
+SET @ActiveQuerySource  = 'none'
 SET @MinRowsDefault     = 500
 SET @ScopeRestricted    = CASE WHEN @SchemaName IS NOT NULL OR @TableName IS NOT NULL OR @ProcedureName IS NOT NULL OR @QueryId IS NOT NULL THEN 1 ELSE 0 END
 SET @AscCheckLimit      = CASE WHEN @ScopeRestricted = 1 THEN 100 ELSE 40 END
@@ -300,8 +305,10 @@ CREATE TABLE #Stats
     AutoUpdateThreshold    decimal(18, 2) NULL,
     ThresholdPercent       decimal(18, 2) NULL,
     HistogramLastKey       nvarchar(200)  NULL,
-    HistogramLastKeyDate   datetime2(0)   NULL,
+    HistogramLastKeyDate   datetime2(7)   NULL,
     HistogramLastKeyNum    decimal(38, 10) NULL,
+    HistogramKeyBaseType   varchar(30)    NULL,
+    AscendingUnconfirmed   bit            NOT NULL DEFAULT (0),
     MaxEqualRows           bigint         NULL,
     MaxStepPercent         decimal(9, 2)  NULL,
     SkewRatio              decimal(18, 2) NULL,
@@ -342,17 +349,20 @@ CREATE TABLE #Findings
 IF OBJECT_ID('tempdb..#QsQuery') IS NOT NULL DROP TABLE #QsQuery
 CREATE TABLE #QsQuery
 (
-    QueryID                    bigint         NOT NULL PRIMARY KEY,
+    QuerySeq                   int            NOT NULL IDENTITY(1, 1) PRIMARY KEY,
+    QuerySource                varchar(20)    NOT NULL,
+    QueryID                    bigint         NULL,
+    QueryHash                  varchar(20)    NULL,
     ObjectID                   bigint         NULL,
     ObjectName                 nvarchar(500)  NULL,
     PlanCount                  int            NOT NULL,
     Executions                 bigint         NOT NULL,
     FastPlanId                 bigint         NULL,
     SlowPlanId                 bigint         NULL,
-    FastAvgDurationSeconds     decimal(18, 4) NULL,
-    SlowAvgDurationSeconds     decimal(18, 4) NULL,
-    MinDurationSeconds         decimal(18, 4) NULL,
-    MaxDurationSeconds         decimal(18, 4) NULL,
+    FastAvgDurationSeconds     decimal(18, 6) NULL,
+    SlowAvgDurationSeconds     decimal(18, 6) NULL,
+    MinDurationSeconds         decimal(18, 6) NULL,
+    MaxDurationSeconds         decimal(18, 6) NULL,
     DurationFlipRatio          decimal(18, 2) NULL,
     BaselineAvgDurationSeconds decimal(18, 4) NULL,
     RecentAvgDurationSeconds   decimal(18, 4) NULL,
@@ -361,10 +371,10 @@ CREATE TABLE #QsQuery
 IF OBJECT_ID('tempdb..#QsTables') IS NOT NULL DROP TABLE #QsTables
 CREATE TABLE #QsTables
 (
-    QueryID     bigint  NOT NULL,
+    QuerySeq    int     NOT NULL,
     SchemaName  sysname NOT NULL,
     TableName   sysname NOT NULL,
-    PRIMARY KEY (QueryID, SchemaName, TableName)
+    PRIMARY KEY (QuerySeq, SchemaName, TableName)
 )
 SET @Sql = N'
 INSERT INTO #ScopeTables (ObjectId, SchemaName, TableName, IsHeap, RowCnt, HasIdentity)
@@ -456,15 +466,23 @@ BEGIN
         SET @Note = ISNULL(@Note + N' ', N'') + N'Query Store options could not be read: ' + ERROR_MESSAGE()
     END CATCH
 END
-IF @QueryId IS NOT NULL AND @QueryStoreReadable = 0
+IF @QuerySourceNorm IN ('auto', 'querystore') AND @QueryStoreReadable = 1
+    SET @ActiveQuerySource = 'querystore'
+ELSE IF @QuerySourceNorm IN ('auto', 'plancache')
+    SET @ActiveQuerySource = 'plancache'
+ELSE
+    SET @ActiveQuerySource = 'none'
+IF @QuerySourceNorm = 'querystore' AND @QueryStoreReadable = 0
+    SET @Note = ISNULL(@Note + N' ', N'') + N'Query Store was requested but is not readable. Query analysis was skipped.'
+IF @QueryId IS NOT NULL AND @ActiveQuerySource <> 'querystore'
 BEGIN
-    RAISERROR('@QueryId requires Query Store to be enabled and READ_WRITE or READ_ONLY on database ''%s''.', 16, 1, @Database)
+    RAISERROR('@QueryId requires Query Store. Use @QuerySource = ''querystore'' or ''auto'' when Query Store is readable.', 16, 1, @Database)
     SET LOCK_TIMEOUT -1
     SET DEADLOCK_PRIORITY NORMAL
     SET TRANSACTION ISOLATION LEVEL READ COMMITTED
     RETURN
 END
-IF @QueryStoreReadable = 1
+IF @ActiveQuerySource = 'querystore'
 BEGIN
     SET @Sql = N'
     ;WITH Runtime AS
@@ -547,12 +565,14 @@ BEGIN
     )
     INSERT INTO #QsQuery
     (
-        QueryID, ObjectID, ObjectName, PlanCount, Executions, FastPlanId, SlowPlanId,
+        QuerySource, QueryID, QueryHash, ObjectID, ObjectName, PlanCount, Executions, FastPlanId, SlowPlanId,
         FastAvgDurationSeconds, SlowAvgDurationSeconds, MinDurationSeconds, MaxDurationSeconds,
         DurationFlipRatio, BaselineAvgDurationSeconds, RecentAvgDurationSeconds, QueryTextShort
     )
     SELECT TOP (@TopN)
+        ''querystore'',
         q.query_id,
+        CONVERT(varchar(20), qq.query_hash, 1),
         q.object_id,
         ObjectName = CASE
                          WHEN ISNULL(q.object_id, 0) = 0 THEN N''<ad hoc>''
@@ -562,17 +582,17 @@ BEGIN
         q.Executions,
         q.FastPlanId,
         q.SlowPlanId,
-        FastAvgDurationSeconds = CAST(q.MinPlanAvgUs / 1000000.0 AS decimal(18, 4)),
-        SlowAvgDurationSeconds = CAST(q.MaxPlanAvgUs / 1000000.0 AS decimal(18, 4)),
-        MinDurationSeconds = CAST(q.MinDurationUs / 1000000.0 AS decimal(18, 4)),
-        MaxDurationSeconds = CAST(q.MaxDurationUs / 1000000.0 AS decimal(18, 4)),
+        FastAvgDurationSeconds = CAST(q.MinPlanAvgUs / 1000000.0 AS decimal(18, 6)),
+        SlowAvgDurationSeconds = CAST(q.MaxPlanAvgUs / 1000000.0 AS decimal(18, 6)),
+        MinDurationSeconds = CAST(q.MinDurationUs / 1000000.0 AS decimal(18, 6)),
+        MaxDurationSeconds = CAST(q.MaxDurationUs / 1000000.0 AS decimal(18, 6)),
         DurationFlipRatio = CASE
                                 WHEN q.MinPlanAvgUs > 0 THEN CAST(q.MaxPlanAvgUs / q.MinPlanAvgUs AS decimal(18, 2))
                                 WHEN q.MinDurationUs > 0 THEN CAST(q.MaxDurationUs / q.MinDurationUs AS decimal(18, 2))
                                 ELSE NULL
                             END,
-        BaselineAvgDurationSeconds = CAST(q.BaselineAvgUs / 1000000.0 AS decimal(18, 4)),
-        RecentAvgDurationSeconds = CAST(q.RecentAvgUs / 1000000.0 AS decimal(18, 4)),
+        BaselineAvgDurationSeconds = CAST(q.BaselineAvgUs / 1000000.0 AS decimal(18, 6)),
+        RecentAvgDurationSeconds = CAST(q.RecentAvgUs / 1000000.0 AS decimal(18, 6)),
         QueryTextShort = LEFT(qt.query_sql_text, 400)
       FROM QueryAgg AS q
      INNER JOIN ' + @QuotedDatabase + N'.sys.query_store_query AS qq
@@ -601,9 +621,9 @@ BEGIN
     BEGIN
         SET @Sql = N'
         ;WITH XMLNAMESPACES (DEFAULT ''http://schemas.microsoft.com/sqlserver/2004/07/showplan'')
-        INSERT INTO #QsTables (QueryID, SchemaName, TableName)
+        INSERT INTO #QsTables (QuerySeq, SchemaName, TableName)
         SELECT DISTINCT
-            qq.QueryID,
+            qq.QuerySeq,
             SchemaName = REPLACE(REPLACE(ISNULL(n.value(''@Schema'', ''sysname''), N''dbo''), N''['', N''''), N'']'', N''''),
             TableName  = REPLACE(REPLACE(n.value(''@Table'', ''sysname''), N''['', N''''), N'']'', N'''')
           FROM #QsQuery AS qq
@@ -622,13 +642,178 @@ BEGIN
         END CATCH
     END
 END
+IF @ActiveQuerySource = 'plancache'
+BEGIN
+    SET @Note = ISNULL(@Note + N' ', N'') + N'Query analysis used the plan cache. The plan cache only covers plans currently cached.'
+    IF OBJECT_ID('tempdb..#PcRaw') IS NOT NULL DROP TABLE #PcRaw
+    CREATE TABLE #PcRaw
+    (
+        PlanHandle         varbinary(64)  NOT NULL,
+        QueryHash          binary(8)      NULL,
+        QueryPlanHash      binary(8)      NULL,
+        ObjectID           int            NULL,
+        Executions         bigint         NOT NULL,
+        TotalDurationUs    bigint         NOT NULL,
+        MinDurationUs      bigint         NOT NULL,
+        MaxDurationUs      bigint         NOT NULL,
+        QueryTextShort     nvarchar(400)  NULL
+    )
+    SET @Sql = N'
+    INSERT INTO #PcRaw (PlanHandle, QueryHash, QueryPlanHash, ObjectID, Executions, TotalDurationUs, MinDurationUs, MaxDurationUs, QueryTextShort)
+    SELECT TOP (200)
+        qs.plan_handle,
+        qs.query_hash,
+        qs.query_plan_hash,
+        st.objectid,
+        CONVERT(bigint, qs.execution_count),
+        CONVERT(bigint, qs.total_elapsed_time),
+        CONVERT(bigint, qs.min_elapsed_time),
+        CONVERT(bigint, qs.max_elapsed_time),
+        LEFT(st.text, 400)
+      FROM sys.dm_exec_query_stats AS qs
+     CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
+     WHERE qs.last_execution_time >= DATEADD(day, -@Days, GETDATE())
+       AND (
+                st.dbid = @DatabaseId
+             OR EXISTS (
+                    SELECT 1
+                      FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
+                     WHERE pa.attribute = N''dbid''
+                       AND TRY_CONVERT(int, pa.value) = @DatabaseId)
+           )
+       AND (@ProcObjectId IS NULL OR st.objectid = @ProcObjectId)
+     ORDER BY qs.max_elapsed_time DESC, qs.total_elapsed_time DESC'
+    BEGIN TRY
+        EXEC sys.sp_executesql @Sql, N'@Days int, @DatabaseId int, @ProcObjectId int', @Days = @Days, @DatabaseId = @DatabaseId, @ProcObjectId = @ProcObjectId
+    END TRY
+    BEGIN CATCH
+        SET @Note = ISNULL(@Note + N' ', N'') + N'Plan cache query stats could not be read (VIEW SERVER STATE is required): ' + ERROR_MESSAGE()
+        DELETE FROM #PcRaw
+    END CATCH
+    IF @ProcObjectId IS NOT NULL
+    BEGIN
+        SET @Sql = N'
+        INSERT INTO #PcRaw (PlanHandle, QueryHash, QueryPlanHash, ObjectID, Executions, TotalDurationUs, MinDurationUs, MaxDurationUs, QueryTextShort)
+        SELECT
+            ps.plan_handle,
+            NULL,
+            NULL,
+            ps.object_id,
+            CONVERT(bigint, ps.execution_count),
+            CONVERT(bigint, ps.total_elapsed_time),
+            CONVERT(bigint, ps.min_elapsed_time),
+            CONVERT(bigint, ps.max_elapsed_time),
+            LEFT(OBJECT_SCHEMA_NAME(ps.object_id, ps.database_id) + N''.'' + OBJECT_NAME(ps.object_id, ps.database_id), 400)
+          FROM sys.dm_exec_procedure_stats AS ps
+         WHERE ps.database_id = @DatabaseId
+           AND ps.object_id = @ProcObjectId
+           AND ps.last_execution_time >= DATEADD(day, -@Days, GETDATE())
+           AND NOT EXISTS (SELECT 1 FROM #PcRaw AS r WHERE r.PlanHandle = ps.plan_handle)'
+        BEGIN TRY
+            EXEC sys.sp_executesql @Sql, N'@Days int, @DatabaseId int, @ProcObjectId int', @Days = @Days, @DatabaseId = @DatabaseId, @ProcObjectId = @ProcObjectId
+        END TRY
+        BEGIN CATCH
+            SET @Note = ISNULL(@Note + N' ', N'') + N'Plan cache procedure stats could not be read: ' + ERROR_MESSAGE()
+        END CATCH
+    END
+    ;WITH HashAgg AS
+    (
+        SELECT
+            QueryHash,
+            ObjectID = MAX(ObjectID),
+            PlanCount = COUNT(DISTINCT ISNULL(QueryPlanHash, PlanHandle)),
+            Executions = SUM(Executions),
+            MinDurationUs = MIN(MinDurationUs),
+            MaxDurationUs = MAX(MaxDurationUs),
+            TotalDurationUs = SUM(TotalDurationUs),
+            FastPlanHandle = MIN(PlanHandle),
+            QueryTextShort = MAX(QueryTextShort)
+          FROM #PcRaw
+         GROUP BY QueryHash
+    )
+    INSERT INTO #QsQuery
+    (
+        QuerySource, QueryID, QueryHash, ObjectID, ObjectName, PlanCount, Executions, FastPlanId, SlowPlanId,
+        FastAvgDurationSeconds, SlowAvgDurationSeconds, MinDurationSeconds, MaxDurationSeconds,
+        DurationFlipRatio, BaselineAvgDurationSeconds, RecentAvgDurationSeconds, QueryTextShort
+    )
+    SELECT TOP (@TopN)
+        'plancache',
+        NULL,
+        CONVERT(varchar(20), h.QueryHash, 1),
+        h.ObjectID,
+        ObjectName = CASE
+                         WHEN ISNULL(h.ObjectID, 0) = 0 THEN N'<ad hoc>'
+                         ELSE COALESCE(OBJECT_SCHEMA_NAME(h.ObjectID, @DatabaseId) + N'.' + OBJECT_NAME(h.ObjectID, @DatabaseId), N'<object_id=' + CAST(h.ObjectID AS nvarchar(20)) + N'>')
+                     END,
+        h.PlanCount,
+        h.Executions,
+        NULL,
+        NULL,
+        FastAvgDurationSeconds = CAST(h.MinDurationUs / 1000000.0 AS decimal(18, 6)),
+        SlowAvgDurationSeconds = CAST(h.MaxDurationUs / 1000000.0 AS decimal(18, 6)),
+        MinDurationSeconds = CAST(h.MinDurationUs / 1000000.0 AS decimal(18, 6)),
+        MaxDurationSeconds = CAST(h.MaxDurationUs / 1000000.0 AS decimal(18, 6)),
+        DurationFlipRatio = CASE WHEN h.MinDurationUs > 0 THEN CAST(h.MaxDurationUs * 1.0 / h.MinDurationUs AS decimal(18, 2)) ELSE NULL END,
+        NULL,
+        NULL,
+        h.QueryTextShort
+      FROM HashAgg AS h
+     WHERE h.Executions >= 1
+       AND (
+                @ProcObjectId IS NOT NULL
+             OR (h.PlanCount > 1 AND h.MinDurationUs > 0 AND h.MaxDurationUs >= h.MinDurationUs * 4.0)
+             OR (h.MinDurationUs > 0 AND h.MaxDurationUs >= h.MinDurationUs * 10.0)
+             OR h.TotalDurationUs >= 1000000
+           )
+     ORDER BY
+        CASE WHEN h.MinDurationUs > 0 THEN h.MaxDurationUs * 1.0 / h.MinDurationUs ELSE 0 END DESC,
+        h.TotalDurationUs DESC
+    IF EXISTS (SELECT 1 FROM #QsQuery WHERE QuerySource = 'plancache')
+    BEGIN
+        IF OBJECT_ID('tempdb..#PcPlan') IS NOT NULL DROP TABLE #PcPlan
+        CREATE TABLE #PcPlan
+        (
+            QuerySeq    int            NOT NULL,
+            PlanHandle  varbinary(64)  NOT NULL,
+            PRIMARY KEY (QuerySeq, PlanHandle)
+        )
+        INSERT INTO #PcPlan (QuerySeq, PlanHandle)
+        SELECT DISTINCT q.QuerySeq, r.PlanHandle
+          FROM #QsQuery AS q
+         INNER JOIN #PcRaw AS r
+            ON (q.QueryHash IS NOT NULL AND CONVERT(varchar(20), r.QueryHash, 1) = q.QueryHash)
+            OR (q.QueryHash IS NULL AND r.ObjectID = q.ObjectID)
+         WHERE q.QuerySource = 'plancache'
+        SET @Sql = N'
+        ;WITH XMLNAMESPACES (DEFAULT ''http://schemas.microsoft.com/sqlserver/2004/07/showplan'')
+        INSERT INTO #QsTables (QuerySeq, SchemaName, TableName)
+        SELECT DISTINCT
+            p.QuerySeq,
+            SchemaName = REPLACE(REPLACE(ISNULL(n.value(''@Schema'', ''sysname''), N''dbo''), N''['', N''''), N'']'', N''''),
+            TableName  = REPLACE(REPLACE(n.value(''@Table'', ''sysname''), N''['', N''''), N'']'', N'''')
+          FROM #PcPlan AS p
+         CROSS APPLY sys.dm_exec_query_plan(p.PlanHandle) AS qp
+         CROSS APPLY (SELECT PlanXml = TRY_CONVERT(xml, qp.query_plan)) AS x
+         CROSS APPLY x.PlanXml.nodes(''//Object[@Table]'') AS t(n)
+         WHERE x.PlanXml IS NOT NULL
+           AND n.value(''@Table'', ''sysname'') IS NOT NULL
+           AND n.value(''@Table'', ''sysname'') NOT LIKE N''#%'''
+        BEGIN TRY
+            EXEC sys.sp_executesql @Sql
+        END TRY
+        BEGIN CATCH
+            SET @Note = ISNULL(@Note + N' ', N'') + N'Plan cache plan XML could not be parsed: ' + ERROR_MESSAGE()
+        END CATCH
+    END
+END
 IF @ProcedureName IS NOT NULL
 BEGIN
     INSERT INTO #ProcTables (SchemaName, TableName)
     SELECT DISTINCT t.SchemaName, t.TableName
       FROM #QsTables AS t
      INNER JOIN #QsQuery AS q
-        ON q.QueryID = t.QueryID
+        ON q.QuerySeq = t.QuerySeq
      WHERE NOT EXISTS (SELECT 1 FROM #ProcTables AS p WHERE p.SchemaName = t.SchemaName AND p.TableName = t.TableName)
     DELETE st
       FROM #ScopeTables AS st
@@ -647,7 +832,7 @@ BEGIN
      WHERE NOT EXISTS (SELECT 1 FROM #ScopeTables AS st WHERE st.SchemaName = t.SchemaName AND st.TableName = t.TableName)
     DELETE q
       FROM #QsQuery AS q
-     WHERE NOT EXISTS (SELECT 1 FROM #QsTables AS t WHERE t.QueryID = q.QueryID)
+     WHERE NOT EXISTS (SELECT 1 FROM #QsTables AS t WHERE t.QuerySeq = q.QuerySeq)
        AND @QueryId IS NULL
 END
 SET @Sql = N'
@@ -760,9 +945,8 @@ SELECT s.ObjectId, s.StatsId
        )
 SET @Sql = N'
 UPDATE s
-   SET HistogramLastKey     = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''date'', ''datetime'', ''datetime2'', ''smalldatetime'', ''datetimeoffset'') THEN CONVERT(nvarchar(30), CONVERT(datetime2(0), h.range_high_key), 126) ELSE CONVERT(nvarchar(200), h.range_high_key) END,
-       HistogramLastKeyDate = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''date'', ''datetime'', ''datetime2'', ''smalldatetime'', ''datetimeoffset'') THEN CONVERT(datetime2(0), h.range_high_key) ELSE NULL END,
-       HistogramLastKeyNum  = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''tinyint'', ''smallint'', ''int'', ''bigint'', ''decimal'', ''numeric'', ''float'', ''real'', ''money'', ''smallmoney'') THEN CONVERT(decimal(38, 10), h.range_high_key) ELSE NULL END,
+   SET HistogramLastKey     = CONVERT(nvarchar(200), h.range_high_key),
+       HistogramKeyBaseType = CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')),
        MaxEqualRows         = x.MaxEqualRows,
        MaxStepPercent       = CASE WHEN s.StatsRows > 0 THEN CAST(x.MaxEqualRows * 100.0 / s.StatsRows AS decimal(9, 2)) ELSE NULL END,
        SkewRatio            = CASE WHEN x.AvgEqualRows > 0 THEN CAST(x.MaxEqualRows * 1.0 / x.AvgEqualRows AS decimal(18, 2)) ELSE NULL END
@@ -795,6 +979,63 @@ BEGIN CATCH
 END CATCH
 IF @HistogramReadable = 1
 BEGIN
+    SET @Sql = N'
+    UPDATE s
+       SET HistogramLastKeyDate = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''date'', ''datetime'', ''datetime2'', ''smalldatetime'', ''datetimeoffset'') THEN CONVERT(datetime2(7), h.range_high_key) ELSE NULL END,
+           HistogramLastKeyNum  = CASE
+                                      WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''tinyint'', ''smallint'', ''int'', ''bigint'', ''decimal'', ''numeric'', ''money'', ''smallmoney'') THEN CONVERT(decimal(38, 10), h.range_high_key)
+                                      WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''float'', ''real'') THEN TRY_CONVERT(decimal(38, 10), CONVERT(float, h.range_high_key))
+                                      ELSE NULL
+                                  END,
+           HistogramLastKey = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''date'', ''datetime'', ''datetime2'', ''smalldatetime'', ''datetimeoffset'') THEN CONVERT(nvarchar(30), CONVERT(datetime2(7), h.range_high_key), 126) ELSE s.HistogramLastKey END
+      FROM #Stats AS s
+     CROSS APPLY (
+            SELECT TOP (1) hh.range_high_key
+              FROM ' + @QuotedDatabase + N'.sys.dm_db_stats_histogram(s.ObjectId, s.StatsId) AS hh
+             ORDER BY hh.step_number DESC
+     ) AS h
+     WHERE s.HistogramLastKey IS NOT NULL'
+    BEGIN TRY
+        EXEC sys.sp_executesql @Sql
+    END TRY
+    BEGIN CATCH
+        SET @Note = ISNULL(@Note + N' ', N'') + N'Set-based histogram key conversion failed; retrying one statistic at a time. ' + ERROR_MESSAGE()
+        IF OBJECT_ID('tempdb..#HistConv') IS NOT NULL DROP TABLE #HistConv
+        CREATE TABLE #HistConv (ObjectId int NOT NULL, StatsId int NOT NULL, PRIMARY KEY (ObjectId, StatsId))
+        INSERT INTO #HistConv (ObjectId, StatsId)
+        SELECT ObjectId, StatsId FROM #Stats WHERE HistogramLastKey IS NOT NULL
+        SELECT @CheckId = 1, @CheckMaxId = COUNT(*) FROM #HistConv
+        WHILE @CheckId <= ISNULL(@CheckMaxId, 0)
+        BEGIN
+            SELECT @WorkObjectId = ObjectId, @WorkStatsId = StatsId
+              FROM (SELECT ObjectId, StatsId, RowNum = ROW_NUMBER() OVER (ORDER BY ObjectId, StatsId) FROM #HistConv) AS x
+             WHERE RowNum = @CheckId
+            BEGIN TRY
+                SET @Sql = N'
+                UPDATE s
+                   SET HistogramLastKeyDate = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''date'', ''datetime'', ''datetime2'', ''smalldatetime'', ''datetimeoffset'') THEN CONVERT(datetime2(7), h.range_high_key) ELSE NULL END,
+                       HistogramLastKeyNum  = CASE
+                                                  WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''tinyint'', ''smallint'', ''int'', ''bigint'', ''decimal'', ''numeric'', ''money'', ''smallmoney'') THEN CONVERT(decimal(38, 10), h.range_high_key)
+                                                  WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''float'', ''real'') THEN TRY_CONVERT(decimal(38, 10), CONVERT(float, h.range_high_key))
+                                                  ELSE NULL
+                                              END,
+                       HistogramLastKey = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(h.range_high_key, ''BaseType'')) IN (''date'', ''datetime'', ''datetime2'', ''smalldatetime'', ''datetimeoffset'') THEN CONVERT(nvarchar(30), CONVERT(datetime2(7), h.range_high_key), 126) ELSE s.HistogramLastKey END
+                  FROM #Stats AS s
+                 CROSS APPLY (
+                        SELECT TOP (1) hh.range_high_key
+                          FROM ' + @QuotedDatabase + N'.sys.dm_db_stats_histogram(s.ObjectId, s.StatsId) AS hh
+                         ORDER BY hh.step_number DESC
+                 ) AS h
+                 WHERE s.ObjectId = @WorkObjectId
+                   AND s.StatsId = @WorkStatsId'
+                EXEC sys.sp_executesql @Sql, N'@WorkObjectId int, @WorkStatsId int', @WorkObjectId = @WorkObjectId, @WorkStatsId = @WorkStatsId
+            END TRY
+            BEGIN CATCH
+                SET @Note = ISNULL(@Note + N' ', N'') + N'Histogram key conversion skipped for object_id ' + CAST(@WorkObjectId AS nvarchar(20)) + N' stats_id ' + CAST(@WorkStatsId AS nvarchar(20)) + N': ' + ERROR_MESSAGE()
+            END CATCH
+            SET @CheckId = @CheckId + 1
+        END
+    END CATCH
     UPDATE s
        SET CurrentMaxValue  = CONVERT(nvarchar(200), IDENT_CURRENT(@QuotedDatabase + N'.' + QUOTENAME(s.SchemaName) + N'.' + QUOTENAME(s.TableName))),
            CurrentMaxSource = 'IDENT_CURRENT'
@@ -802,18 +1043,11 @@ BEGIN
      WHERE s.IsIdentity = 1
        AND s.LeadingColumn IS NOT NULL
     UPDATE s
-       SET AscendingBeyond = 1
+       SET AscendingBeyond = CASE WHEN TRY_CONVERT(decimal(38, 10), s.CurrentMaxValue) > s.HistogramLastKeyNum THEN 1 ELSE 0 END
       FROM #Stats AS s
      WHERE s.HistogramLastKeyNum IS NOT NULL
        AND s.CurrentMaxSource = 'IDENT_CURRENT'
-       AND TRY_CONVERT(decimal(38, 10), s.CurrentMaxValue) > s.HistogramLastKeyNum
-    UPDATE s
-       SET AscendingBeyond = 1
-      FROM #Stats AS s
-     WHERE s.LeadingType IN (N'date', N'datetime', N'datetime2', N'smalldatetime', N'datetimeoffset')
-       AND s.HistogramLastKeyDate IS NOT NULL
-       AND s.HistogramLastKeyDate < DATEADD(hour, -12, SYSDATETIME())
-       AND (ISNULL(s.ModificationCounter, 0) > 0 OR s.LastUpdated < DATEADD(day, -1, SYSDATETIME()) OR s.TableRows >= @MinRowsDefault)
+       AND TRY_CONVERT(decimal(38, 10), s.CurrentMaxValue) IS NOT NULL
 END
 IF @CheckAscendingKey = 1 AND @HistogramReadable = 1
 BEGIN
@@ -840,12 +1074,13 @@ BEGIN
              OR (s.LeadingType IN (N'tinyint', N'smallint', N'int', N'bigint', N'decimal', N'numeric') AND s.IndexForMax IS NOT NULL)
            )
        AND (
-                s.AscendingBeyond = 1
-             OR @ScopeRestricted = 1
+                @ScopeRestricted = 1
              OR ISNULL(s.ModificationCounter, 0) > 0
              OR s.LastUpdated < DATEADD(day, -2, SYSDATETIME())
+             OR s.IsIdentity = 1
+             OR s.LeadingType IN (N'date', N'datetime', N'datetime2', N'smalldatetime', N'datetimeoffset')
            )
-     ORDER BY s.AscendingBeyond DESC, s.ModificationCounter DESC, s.StatsRows DESC
+     ORDER BY s.ModificationCounter DESC, s.StatsRows DESC
     SELECT @CheckId = MIN(CheckId), @CheckMaxId = MAX(CheckId) FROM #AscSeek
     WHILE @CheckId IS NOT NULL AND @CheckId <= ISNULL(@CheckMaxId, 0)
     BEGIN
@@ -859,7 +1094,7 @@ BEGIN
           FROM #AscSeek
          WHERE CheckId = @CheckId
         SET @MaxOut = NULL
-        SET @MaxSql = N'SELECT TOP (1) @MaxOut = CONVERT(nvarchar(100), t.' + QUOTENAME(@WorkColumn) + N', 126) FROM ' + @QuotedDatabase + N'.' + QUOTENAME(@WorkSchema) + N'.' + QUOTENAME(@WorkTable) + N' AS t WITH (NOLOCK, INDEX(' + QUOTENAME(@WorkIndex) + N')) ORDER BY t.' + QUOTENAME(@WorkColumn) + N' DESC'
+        SET @MaxSql = N'SELECT TOP (1) @MaxOut = CONVERT(nvarchar(100), t.' + QUOTENAME(@WorkColumn) + N', 126) FROM ' + @QuotedDatabase + N'.' + QUOTENAME(@WorkSchema) + N'.' + QUOTENAME(@WorkTable) + N' AS t WITH (NOLOCK, INDEX(' + QUOTENAME(@WorkIndex) + N')) WHERE t.' + QUOTENAME(@WorkColumn) + N' IS NOT NULL ORDER BY t.' + QUOTENAME(@WorkColumn) + N' DESC'
         BEGIN TRY
             EXEC sys.sp_executesql @MaxSql, N'@MaxOut nvarchar(100) OUTPUT', @MaxOut = @MaxOut OUTPUT
             SET @AscChecks = @AscChecks + 1
@@ -867,11 +1102,11 @@ BEGIN
                SET CurrentMaxValue  = @MaxOut,
                    CurrentMaxSource = 'INDEX_SEEK',
                    AscendingBeyond  = CASE
-                                          WHEN HistogramLastKeyDate IS NOT NULL AND TRY_CONVERT(datetime2(0), @MaxOut) > HistogramLastKeyDate THEN 1
+                                          WHEN HistogramLastKeyDate IS NOT NULL AND TRY_CONVERT(datetime2(7), @MaxOut, 126) > HistogramLastKeyDate THEN 1
                                           WHEN HistogramLastKeyNum IS NOT NULL AND TRY_CONVERT(decimal(38, 10), @MaxOut) > HistogramLastKeyNum THEN 1
-                                          WHEN HistogramLastKey IS NOT NULL AND @MaxOut IS NOT NULL AND @MaxOut > HistogramLastKey THEN 1
-                                          ELSE AscendingBeyond
-                                      END
+                                          ELSE 0
+                                      END,
+                   AscendingUnconfirmed = 0
              WHERE ObjectId = @WorkObjectId
                AND StatsId = @WorkStatsId
         END TRY
@@ -881,6 +1116,18 @@ BEGIN
         SET @CheckId = @CheckId + 1
     END
 END
+IF @HistogramReadable = 1
+    UPDATE s
+       SET AscendingUnconfirmed = 1
+      FROM #Stats AS s
+     WHERE s.AscendingBeyond = 0
+       AND ISNULL(s.CurrentMaxSource, '') <> 'INDEX_SEEK'
+       AND NOT (s.IsIdentity = 1 AND s.CurrentMaxSource = 'IDENT_CURRENT' AND s.HistogramLastKeyNum IS NOT NULL)
+       AND (
+                s.LeadingType IN (N'date', N'datetime', N'datetime2', N'smalldatetime', N'datetimeoffset')
+             OR s.IsIdentity = 1
+           )
+       AND (s.HistogramLastKeyDate IS NOT NULL OR s.HistogramLastKeyNum IS NOT NULL OR s.HistogramLastKey IS NOT NULL)
 IF @AutoCreateStats = 0
     INSERT INTO #Findings (SeverityRank, Severity, Score, FindingType, Detail, Recommendation, UpdateStatisticsSql)
     VALUES (1, 'Critical', 3000, 'AUTO_CREATE_STATS_OFF',
@@ -947,18 +1194,35 @@ INSERT INTO #Findings
     NoRecompute, HistogramLastKey, CurrentMaxValue, Detail, Recommendation, UpdateStatisticsSql
 )
 SELECT
-    CASE WHEN s.AscendingBeyond = 1 AND s.CurrentMaxSource = 'INDEX_SEEK' THEN 1 ELSE 2 END,
-    CASE WHEN s.AscendingBeyond = 1 AND s.CurrentMaxSource = 'INDEX_SEEK' THEN 'Critical' ELSE 'High' END,
-    2200 + CASE WHEN s.CurrentMaxSource = 'INDEX_SEEK' THEN 200 ELSE 0 END + ISNULL(s.ModificationCounter, 0) / 100.0,
+    1, 'Critical',
+    2200 + ISNULL(s.ModificationCounter, 0) / 100.0,
     'ASCENDING_KEY',
     s.SchemaName, s.TableName, s.StatsName, s.LeadingColumn,
     s.LastUpdated, s.StatsRows, s.ModificationCounter, s.PctModified, s.SamplePercent, s.AutoUpdateThreshold, s.ThresholdPercent,
     s.NoRecompute, s.HistogramLastKey, s.CurrentMaxValue,
-    N'Leading column ' + ISNULL(s.LeadingColumn, N'?') + N' looks like an ascending key. Histogram last step=' + ISNULL(s.HistogramLastKey, N'NULL') + N', current max=' + ISNULL(s.CurrentMaxValue, N'not probed') + N' (' + ISNULL(s.CurrentMaxSource, N'histogram/date heuristic') + N'). New rows beyond the last step are often estimated as 1 row, which matches a report that degrades over a few days after a stats update.',
+    N'Confirmed ascending key on ' + ISNULL(s.LeadingColumn, N'?') + N'. Histogram last step=' + ISNULL(s.HistogramLastKey, N'NULL') + N', current max=' + ISNULL(s.CurrentMaxValue, N'NULL') + N' (' + ISNULL(s.CurrentMaxSource, N'probe') + N'). New rows beyond the last step are often estimated as 1 row, which matches a report that degrades over a few days after a stats update.',
     N'Update this statistic after loads and consider a nightly or more frequent refresh for this ascending key. FULLSCAN is preferred. A filtered statistic on recent dates can help if the report always reads the newest slice. Do not rely on auto-update alone for this pattern.',
     N'UPDATE STATISTICS ' + QUOTENAME(s.SchemaName) + N'.' + QUOTENAME(s.TableName) + N' (' + QUOTENAME(s.StatsName) + N') WITH FULLSCAN;'
   FROM #Stats AS s
  WHERE s.AscendingBeyond = 1
+   AND s.CurrentMaxSource IN ('INDEX_SEEK', 'IDENT_CURRENT')
+   AND (@ScopeRestricted = 1 OR ISNULL(s.TableRows, 0) >= @MinRowsDefault)
+INSERT INTO #Findings
+(
+    SeverityRank, Severity, Score, FindingType, SchemaName, TableName, StatsName, LeadingColumn,
+    LastUpdated, StatsRows, ModificationCounter, PctModified, SamplePercent, AutoUpdateThreshold, ThresholdPercent,
+    NoRecompute, HistogramLastKey, CurrentMaxValue, Detail, Recommendation, UpdateStatisticsSql
+)
+SELECT
+    4, 'Low', 300 + ISNULL(s.ModificationCounter, 0) / 100.0, 'ASCENDING_KEY_UNCONFIRMED',
+    s.SchemaName, s.TableName, s.StatsName, s.LeadingColumn,
+    s.LastUpdated, s.StatsRows, s.ModificationCounter, s.PctModified, s.SamplePercent, s.AutoUpdateThreshold, s.ThresholdPercent,
+    s.NoRecompute, s.HistogramLastKey, s.CurrentMaxValue,
+    N'Unconfirmed ascending-key candidate on ' + ISNULL(s.LeadingColumn, N'?') + N'. Histogram last step=' + ISNULL(s.HistogramLastKey, N'NULL') + N'. Current max was not probed, so this is not treated as a confirmed out-of-range key.',
+    N'If this column is filtered by the slow report, confirm the current max with a single-row index seek or enable @CheckAscendingKey, then update the statistic if the max is beyond the last histogram step.',
+    N'UPDATE STATISTICS ' + QUOTENAME(s.SchemaName) + N'.' + QUOTENAME(s.TableName) + N' (' + QUOTENAME(s.StatsName) + N') WITH FULLSCAN;'
+  FROM #Stats AS s
+ WHERE s.AscendingUnconfirmed = 1
    AND (@ScopeRestricted = 1 OR ISNULL(s.TableRows, 0) >= @MinRowsDefault)
 INSERT INTO #Findings
 (
@@ -1113,16 +1377,16 @@ IF EXISTS (SELECT 1 FROM #QsQuery)
         NoRecompute, HistogramLastKey, CurrentMaxValue, Detail, Recommendation, UpdateStatisticsSql
     )
     SELECT
-        2, 'High', 1700 + ISNULL(q.DurationFlipRatio, 0), 'QUERY_STORE_FLIP',
+        2, 'High', 1700 + ISNULL(q.DurationFlipRatio, 0), 'QUERY_FLIP',
         t.SchemaName, t.TableName, NULL, NULL,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
         NULL, NULL, NULL,
-        N'Query Store query_id ' + CAST(q.QueryID AS nvarchar(20)) + N' (' + ISNULL(q.ObjectName, N'<ad hoc>') + N') flipped between ' + CAST(ISNULL(q.FastAvgDurationSeconds, q.MinDurationSeconds) AS nvarchar(30)) + N' s and ' + CAST(ISNULL(q.SlowAvgDurationSeconds, q.MaxDurationSeconds) AS nvarchar(30)) + N' s (ratio ' + CAST(ISNULL(q.DurationFlipRatio, 0) AS nvarchar(20)) + N'). Table ' + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) + N' is in the plan. Related statistics findings on this table: ' + CAST((SELECT COUNT(*) FROM #Findings AS f WHERE f.SchemaName = t.SchemaName AND f.TableName = t.TableName) AS nvarchar(20)) + N'.',
-        N'Update the statistics on this table that support the report predicates, then compare the fast and slow plans in Query Store. If the slow plan returns after the next load, schedule this UPDATE STATISTICS in the batch job.',
+        N'Source=' + q.QuerySource + N'. Query ' + ISNULL(CAST(q.QueryID AS nvarchar(20)), ISNULL(q.QueryHash, N'?')) + N' (' + ISNULL(q.ObjectName, N'<ad hoc>') + N') ran between ' + CAST(ISNULL(q.FastAvgDurationSeconds, q.MinDurationSeconds) AS nvarchar(30)) + N' s and ' + CAST(ISNULL(q.SlowAvgDurationSeconds, q.MaxDurationSeconds) AS nvarchar(30)) + N' s (ratio ' + CAST(ISNULL(q.DurationFlipRatio, 0) AS nvarchar(20)) + N'). Table ' + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) + N' is in the plan. Related statistics findings on this table: ' + CAST((SELECT COUNT(*) FROM #Findings AS f WHERE f.SchemaName = t.SchemaName AND f.TableName = t.TableName) AS nvarchar(20)) + N'.',
+        N'Update the statistics on this table that support the report predicates, then compare the fast and slow plans. If the slow plan returns after the next load, schedule this UPDATE STATISTICS in the batch job.',
         N'UPDATE STATISTICS ' + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) + N' WITH FULLSCAN;'
       FROM #QsQuery AS q
      INNER JOIN #QsTables AS t
-        ON t.QueryID = q.QueryID
+        ON t.QuerySeq = q.QuerySeq
      WHERE EXISTS (SELECT 1 FROM #ScopeTables AS sc WHERE sc.SchemaName = t.SchemaName AND sc.TableName = t.TableName)
 SELECT @FindingCount = COUNT(*) FROM #Findings
 SELECT @StatsCount = COUNT(*) FROM #Stats
@@ -1139,6 +1403,8 @@ SELECT
     AutoUpdateThresholdRule    = CASE WHEN @CompatibilityLevel >= 130 THEN N'MIN(500 + 20% of rows, SQRT(1000 * rows))' ELSE N'500 + 20% of rows (legacy)' END,
     QueryStoreOn               = @IsQueryStoreOn,
     QueryStoreState            = @QueryStoreState,
+    QuerySourceRequested       = @QuerySourceNorm,
+    QuerySourceUsed            = @ActiveQuerySource,
     HistogramReadable          = @HistogramReadable,
     SchemaFilter               = @SchemaName,
     TableFilter                = @TableName,
@@ -1194,19 +1460,21 @@ SELECT TOP (@TopN)
     f.UpdateStatisticsSql
   FROM #Findings AS f
  ORDER BY f.SeverityRank, f.Score DESC, f.FindingId
-IF @QueryStoreReadable = 0
+IF @ActiveQuerySource = 'none' OR NOT EXISTS (SELECT 1 FROM #QsQuery)
     SELECT
-        ReportSection              = CONVERT(varchar(40), 'QUERY_STORE'),
+        ReportSection              = CONVERT(varchar(40), 'QUERY_PERF'),
+        QuerySource                = @ActiveQuerySource,
         QueryID                    = CONVERT(bigint, NULL),
+        QueryHash                  = CONVERT(varchar(20), NULL),
         ObjectName                 = CONVERT(nvarchar(500), NULL),
         PlanCount                  = CONVERT(int, NULL),
         Executions                 = CONVERT(bigint, NULL),
         FastPlanId                 = CONVERT(bigint, NULL),
         SlowPlanId                 = CONVERT(bigint, NULL),
-        FastAvgDurationSeconds     = CONVERT(decimal(18, 4), NULL),
-        SlowAvgDurationSeconds     = CONVERT(decimal(18, 4), NULL),
-        MinDurationSeconds         = CONVERT(decimal(18, 4), NULL),
-        MaxDurationSeconds         = CONVERT(decimal(18, 4), NULL),
+        FastAvgDurationSeconds     = CONVERT(decimal(18, 6), NULL),
+        SlowAvgDurationSeconds     = CONVERT(decimal(18, 6), NULL),
+        MinDurationSeconds         = CONVERT(decimal(18, 6), NULL),
+        MaxDurationSeconds         = CONVERT(decimal(18, 6), NULL),
         DurationFlipRatio          = CONVERT(decimal(18, 2), NULL),
         BaselineAvgDurationSeconds = CONVERT(decimal(18, 4), NULL),
         RecentAvgDurationSeconds   = CONVERT(decimal(18, 4), NULL),
@@ -1214,33 +1482,16 @@ IF @QueryStoreReadable = 0
         RelatedStatsFindings       = CONVERT(int, NULL),
         QueryTextShort             = CONVERT(nvarchar(400), NULL),
         Notes                      = CASE
-                                         WHEN ISNULL(@IsQueryStoreOn, 0) = 0 THEN N'Query Store is not enabled on ' + @QuotedDatabase + N'. Statistics findings above still apply. Enable Query Store to connect plan flips to tables.'
-                                         ELSE N'Query Store is not readable (state=' + ISNULL(@QueryStoreState, N'?') + N'). Statistics findings above still apply.'
+                                         WHEN @ActiveQuerySource = 'none' THEN N'Query analysis was skipped. Statistics findings above still apply.'
+                                         WHEN @ActiveQuerySource = 'plancache' THEN N'Plan cache source. No cached queries for this database met the expensive, multi-plan, or min/max duration thresholds. The plan cache only covers plans currently cached.'
+                                         ELSE N'Query Store is ' + @QueryStoreState + N'. No queries in the last ' + CAST(@Days AS nvarchar(10)) + N' day(s) met the flip or regression thresholds (plan duration ratio 4x, min/max 10x, or recent/baseline 2x).'
                                      END
-ELSE IF NOT EXISTS (SELECT 1 FROM #QsQuery)
-    SELECT
-        ReportSection              = CONVERT(varchar(40), 'QUERY_STORE'),
-        QueryID                    = CONVERT(bigint, NULL),
-        ObjectName                 = CONVERT(nvarchar(500), NULL),
-        PlanCount                  = CONVERT(int, NULL),
-        Executions                 = CONVERT(bigint, NULL),
-        FastPlanId                 = CONVERT(bigint, NULL),
-        SlowPlanId                 = CONVERT(bigint, NULL),
-        FastAvgDurationSeconds     = CONVERT(decimal(18, 4), NULL),
-        SlowAvgDurationSeconds     = CONVERT(decimal(18, 4), NULL),
-        MinDurationSeconds         = CONVERT(decimal(18, 4), NULL),
-        MaxDurationSeconds         = CONVERT(decimal(18, 4), NULL),
-        DurationFlipRatio          = CONVERT(decimal(18, 2), NULL),
-        BaselineAvgDurationSeconds = CONVERT(decimal(18, 4), NULL),
-        RecentAvgDurationSeconds   = CONVERT(decimal(18, 4), NULL),
-        TablesTouched              = CONVERT(nvarchar(1000), NULL),
-        RelatedStatsFindings       = CONVERT(int, NULL),
-        QueryTextShort             = CONVERT(nvarchar(400), NULL),
-        Notes                      = N'Query Store is ' + @QueryStoreState + N'. No queries in the last ' + CAST(@Days AS nvarchar(10)) + N' day(s) met the flip or regression thresholds (plan duration ratio 4x, min/max 10x, or recent/baseline 2x).'
 ELSE
     SELECT
-        ReportSection              = CONVERT(varchar(40), 'QUERY_STORE'),
+        ReportSection              = CONVERT(varchar(40), 'QUERY_PERF'),
+        q.QuerySource,
         q.QueryID,
+        q.QueryHash,
         q.ObjectName,
         q.PlanCount,
         q.Executions,
@@ -1253,12 +1504,12 @@ ELSE
         q.DurationFlipRatio,
         q.BaselineAvgDurationSeconds,
         q.RecentAvgDurationSeconds,
-        TablesTouched              = STUFF((SELECT N', ' + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) FROM #QsTables AS t WHERE t.QueryID = q.QueryID ORDER BY t.SchemaName, t.TableName FOR XML PATH(''), TYPE).value('.', 'nvarchar(1000)'), 1, 2, N''),
-        RelatedStatsFindings       = (SELECT COUNT(*) FROM #Findings AS f INNER JOIN #QsTables AS t ON t.SchemaName = f.SchemaName AND t.TableName = f.TableName WHERE t.QueryID = q.QueryID),
+        TablesTouched              = STUFF((SELECT N', ' + QUOTENAME(t.SchemaName) + N'.' + QUOTENAME(t.TableName) FROM #QsTables AS t WHERE t.QuerySeq = q.QuerySeq ORDER BY t.SchemaName, t.TableName FOR XML PATH(''), TYPE).value('.', 'nvarchar(1000)'), 1, 2, N''),
+        RelatedStatsFindings       = (SELECT COUNT(*) FROM #Findings AS f INNER JOIN #QsTables AS t ON t.SchemaName = f.SchemaName AND t.TableName = f.TableName WHERE t.QuerySeq = q.QuerySeq),
         q.QueryTextShort,
-        Notes                      = CONVERT(nvarchar(1000), NULL)
+        Notes                      = CASE WHEN q.QuerySource = 'plancache' THEN N'Plan cache only covers plans currently cached.' ELSE CONVERT(nvarchar(1000), NULL) END
       FROM #QsQuery AS q
-     ORDER BY q.DurationFlipRatio DESC, q.Executions DESC, q.QueryID
+     ORDER BY q.DurationFlipRatio DESC, q.Executions DESC, q.QuerySeq
 IF @LevelNorm <> 'detailed'
 BEGIN
     SET LOCK_TIMEOUT -1
@@ -1315,14 +1566,16 @@ SELECT TOP (@TopN)
     s.CurrentMaxValue,
     s.CurrentMaxSource,
     s.AscendingBeyond,
+    s.AscendingUnconfirmed,
     s.IndexForMax,
-    Recommendation    = CASE WHEN s.AscendingBeyond = 1 THEN N'Update this ascending-key statistic after loads; FULLSCAN preferred.' ELSE N'No values beyond the last histogram step were confirmed.' END,
+    Recommendation    = CASE WHEN s.AscendingBeyond = 1 THEN N'Confirmed: current max is beyond the last histogram step. Update this statistic after loads; FULLSCAN preferred.' WHEN s.AscendingUnconfirmed = 1 THEN N'Unconfirmed: current max was not probed.' ELSE N'Current max is not beyond the last histogram step.' END,
     UpdateStatisticsSql = CASE WHEN s.AscendingBeyond = 1 THEN N'UPDATE STATISTICS ' + QUOTENAME(s.SchemaName) + N'.' + QUOTENAME(s.TableName) + N' (' + QUOTENAME(s.StatsName) + N') WITH FULLSCAN;' ELSE NULL END
   FROM #Stats AS s
  WHERE s.LeadingType IN (N'date', N'datetime', N'datetime2', N'smalldatetime', N'datetimeoffset')
     OR s.IsIdentity = 1
     OR s.AscendingBeyond = 1
- ORDER BY s.AscendingBeyond DESC, s.ModificationCounter DESC, s.StatsRows DESC
+    OR s.AscendingUnconfirmed = 1
+ ORDER BY s.AscendingBeyond DESC, s.AscendingUnconfirmed DESC, s.ModificationCounter DESC, s.StatsRows DESC
 SELECT TOP (@TopN)
     ReportSection     = CONVERT(varchar(40), 'HISTOGRAM_SKEW'),
     RankOrder         = ROW_NUMBER() OVER (ORDER BY s.MaxStepPercent DESC, s.SkewRatio DESC, s.StatsRows DESC),

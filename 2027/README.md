@@ -15,7 +15,7 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.ProtectDatabaseDDL` | `ProtectDatabaseDDL.sql` | Manages a database DDL trigger that blocks table changes unless the login is a sysadmin. |
 | `dbo.DefineExtendedEvent` | `DefineExtendedEvent.sql` | Generates T-SQL for an Extended Events session that captures SQL statements, logins, and logouts. Optional login filter. Does not execute the generated session DDL. |
 | `dbo.ShowLoginActivity` | `ShowLoginActivity.sql` | Searches traces, audits, Extended Events, error logs, live sessions, and login metadata for proof of logins for one login name. Default window is 7 days; `@StartDate` / `@EndDate` set an explicit range. |
-| `dbo.AnalyzeStatistics` | `AnalyzeStatistics.sql` | Read-only statistics diagnostic for stale stats, sample rates, ascending keys, histogram skew, and Query Store plan flips. Recommends `UPDATE STATISTICS` without executing it. |
+| `dbo.AnalyzeStatistics` | `AnalyzeStatistics.sql` | Read-only statistics diagnostic for stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries. Uses Query Store when available and otherwise the plan cache. Recommends `UPDATE STATISTICS` without executing it. |
 
 ## ShowLoginActivity
 
@@ -35,7 +35,8 @@ EXEC dbo.ShowLoginActivity @LoginName = N'SomeLogin', @Days = 0, @IncludeOrphane
 EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase';
 EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @SchemaName = N'dbo', @TableName = N'Orders', @Level = 'detailed';
 EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @ProcedureName = N'dbo.SlowReport', @Days = 7;
+EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @QuerySource = 'plancache';
 EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @QueryId = 42, @Level = 'detailed';
 ```
 
-Default result sets are settings, a finding summary, ranked findings with a ready-to-run `UPDATE STATISTICS` statement, and Query Store plan flips when Query Store is enabled. Detailed adds the statistics inventory, ascending-key checks, and histogram skew. `@CheckAscendingKey = 1` uses `IDENT_CURRENT` and optional single-row index seeks only. Query Store durations are reported in seconds. The procedure does not update statistics.
+Default result sets are settings, a finding summary, ranked findings with a ready-to-run `UPDATE STATISTICS` statement, and query performance from Query Store or the plan cache. `@QuerySource` defaults to `auto`: Query Store when it is readable, otherwise the plan cache. The plan cache only covers plans currently cached. Detailed adds the statistics inventory, ascending-key checks, and histogram skew. An ascending-key finding is reported only when the current max is confirmed beyond the last histogram step. Durations are reported in seconds. The procedure does not update statistics.
