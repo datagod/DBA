@@ -11,29 +11,31 @@
     EXEC dbo.FindInjectionPoints @Database = N'YourDatabase', @MinCriticality = N'High'
     EXEC dbo.FindInjectionPoints @Database = N'YourDatabase', @ShowProgress = 0
 
-  Scans stored procedures in one database for dynamic SQL that is executed with
-  EXEC(...) / EXECUTE(...) or with sp_executesql that has no parameter list,
-  especially when procedure input parameters are concatenated into the command
-  text. Comments are stripped before matching so commented-out code is ignored.
-  The initial load keeps only candidate procedures that could contain a
-  reportable EXEC/EXECUTE or sp_executesql form. Progress messages are sent with
-  RAISERROR ... WITH NOWAIT so they appear immediately in the client Messages
-  tab. Pass @ShowProgress = 0 to suppress them.
+  Scans stored procedures that have at least one input parameter for dynamic SQL
+  that concatenates an input parameter into a string and then executes that
+  string. That includes EXEC/EXECUTE of a built variable, inline
+  EXEC/EXECUTE('...' + @param), and sp_executesql with or without a parameter
+  list when an input parameter is concatenated into the command text. An input
+  parameter copied into a local alias is treated as that parameter. CONCAT()
+  counts as concatenation. Comments are stripped before matching so commented-out
+  code is ignored. Procedures with no input parameters are not loaded. The
+  initial load keeps only candidate procedures that have input parameters and
+  could contain a reportable EXEC/EXECUTE or sp_executesql form. A definition is
+  imported only when EXEC or EXECUTE is followed by '(' or '@', allowing spaces,
+  tabs, newlines, and comments in between, or when the definition contains
+  sp_executesql. Ordinary EXEC calls of other procedures are not imported.
+  Progress messages are sent with RAISERROR ... WITH NOWAIT so they appear
+  immediately in the client Messages tab. Pass @ShowProgress = 0 to suppress them.
 
   Criticality
     Critical  EXEC/EXECUTE of concatenated SQL, and a string input parameter
               (varchar/nvarchar/char/nchar/text/ntext/sysname) is concatenated
               without QUOTENAME or quote-doubling.
     High      EXEC/EXECUTE concatenates a non-string input parameter, or
-              sp_executesql is called with no parameter list and an input
-              parameter is concatenated, or a string parameter is concatenated
-              only after REPLACE quote-doubling.
-    Medium    EXEC/EXECUTE concatenates a local variable or unknown expression,
-              or EXEC('...' + ...) is used and risk is present without a matched
-              input parameter.
-    Low       EXEC/EXECUTE of dynamic SQL with no detected input-parameter
-              concatenation, or every matched input parameter is wrapped with
-              QUOTENAME.
+              sp_executesql concatenates an input parameter into the command
+              text, or a string parameter is concatenated only after REPLACE
+              quote-doubling.
+    Low       Every matched input parameter is wrapped with QUOTENAME.
 
   Result columns: DatabaseName, SchemaName, ProcedureName, FullName, LineNumber,
   Criticality, FindingReason, MatchedParameters, DynamicSqlSnippet, RecommendedAction.
@@ -67,11 +69,13 @@ AS
 ---------------------------------------------------------------------------------------------------
 -- Date Created: 2026-12-27
 -- Author:       William McEvoy
--- Description:  Scans stored procedures in a target database for injectable dynamic SQL.
---               Reports EXEC/EXECUTE concatenations and unparameterized sp_executesql calls,
---               ranks each finding, and recommends parameterized sp_executesql with named
---               parameters. Requires SQL Server 2019 (15.x) or later. Does not rewrite code;
---               use dbo.FixInjectionPoints to generate a safer procedure definition.
+-- Description:  Scans stored procedures that have input parameters for dynamic SQL that
+--               concatenates an input parameter into a command string and then executes it.
+--               Reports EXEC/EXECUTE of a concatenated string or variable and sp_executesql
+--               whose command text concatenates an input parameter, ranks each finding, and
+--               recommends parameterized sp_executesql with named parameters. Requires SQL
+--               Server 2019 (15.x) or later. Does not rewrite code; use dbo.FixInjectionPoints
+--               to generate a safer procedure definition.
 ---------------------------------------------------------------------------------------------------
 -- Version:      1.0
 -- Date Revised: 2026-12-27
@@ -100,6 +104,18 @@ AS
 --               cannot contain a reportable dynamic SQL form, cache assignment text for each
 --               dynamic SQL variable, and replace the remaining per-character EXEC, sp_executesql,
 --               and assignment walks with span jumps. Findings stay the same as v1.2.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.4
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Report only dynamic SQL that concatenates an input parameter and then executes
+--               that string. Skip procedures that have no input parameters before their
+--               definitions are loaded. Drop findings that do not match an input parameter,
+--               including static dynamic SQL and concatenations of unrelated local variables.
+--               Existing parameters, result columns, and @ShowProgress behavior stay the same.
+--               Import a definition only when it contains sp_executesql or EXEC/EXECUTE
+--               followed by '(' or '@' after whitespace or comments. Ordinary procedure
+--               calls are not imported. Findings stay the same.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
@@ -173,7 +189,6 @@ DECLARE
     @AssignPos        int,
     @EqPos            int,
     @AliasLocal       sysname,
-    @LocalHit         bit,
     @DefUpper         nvarchar(max),
     @MaybeDynamic     bit,
     @NextQuote        int,
@@ -277,8 +292,16 @@ IF OBJECT_ID(N'tempdb..#Findings') IS NOT NULL DROP TABLE #Findings
 IF OBJECT_ID(N'tempdb..#Aliases') IS NOT NULL DROP TABLE #Aliases
 IF OBJECT_ID(N'tempdb..#AssignCache') IS NOT NULL DROP TABLE #AssignCache
 IF OBJECT_ID(N'tempdb..#ScanCache') IS NOT NULL DROP TABLE #ScanCache
+IF OBJECT_ID(N'tempdb..#LoadBuf') IS NOT NULL DROP TABLE #LoadBuf
 
 CREATE TABLE #Procs
+(
+    ObjectId       int            NOT NULL PRIMARY KEY,
+    SchemaName     sysname        NOT NULL,
+    ProcedureName  sysname        NOT NULL,
+    Definition     nvarchar(max)  NULL
+)
+CREATE TABLE #LoadBuf
 (
     ObjectId       int            NOT NULL PRIMARY KEY,
     SchemaName     sysname        NOT NULL,
@@ -311,8 +334,7 @@ CREATE TABLE #ScanCache
     Matched            nvarchar(1000) NOT NULL,
     StringUnescaped    bit            NOT NULL,
     StringEscaped      bit            NOT NULL,
-    NonStringHit       bit            NOT NULL,
-    LocalHit           bit            NOT NULL
+    NonStringHit       bit            NOT NULL
 )
 CREATE TABLE #Findings
 (
@@ -339,14 +361,15 @@ WHERE p.is_ms_shipped = 0
   AND (@ProcedureName IS NULL OR p.name = @ProcedureName)'
 EXEC sys.sp_executesql @Sql, N'@SchemaName sysname, @ProcedureName sysname, @ProcTotal int OUTPUT', @SchemaName = @SchemaName, @ProcedureName = @ProcedureName, @ProcTotal = @ProcTotal OUTPUT
 
--- Conservative load filter: keep a procedure unless it clearly cannot contain a
--- v1.2-reportable form. SP_EXECUTESQL is always kept. EXEC/EXECUTE is kept when
--- whitespace-stripped text has EXEC( / EXECUTE( / EXEC@ / EXECUTE@, or when a comment
--- marker is present and could sit between the keyword and '(' or '@'.
--- CASE keeps the whitespace strip off procedures that are already kept or skipped.
--- The later prefilter still applies the precise token check.
+-- Import a definition only when it contains a reportable dynamic SQL form.
+-- Procedures with no input parameters are excluded first. A cheap LIKE keeps
+-- only definitions that mention EXEC or sp_executesql. The precise check then
+-- looks at the short window after each EXEC/EXECUTE: spaces, tabs, newlines,
+-- and comments may sit between the keyword and '(' or '@'. EXEC @rc = proc is
+-- a procedure call, not dynamic SQL, and is not imported. No whole-definition
+-- UPPER or REPLACE is used for this filter.
 SET @Sql = N'
-INSERT INTO #Procs (ObjectId, SchemaName, ProcedureName, Definition)
+INSERT INTO #LoadBuf (ObjectId, SchemaName, ProcedureName, Definition)
 SELECT p.object_id, s.name, p.name, m.definition
 FROM ' + @QuotedDatabase + N'.sys.procedures AS p
 INNER JOIN ' + @QuotedDatabase + N'.sys.schemas AS s ON s.schema_id = p.schema_id
@@ -354,17 +377,104 @@ LEFT JOIN ' + @QuotedDatabase + N'.sys.sql_modules AS m ON m.object_id = p.objec
 WHERE p.is_ms_shipped = 0
   AND (@SchemaName IS NULL OR s.name = @SchemaName)
   AND (@ProcedureName IS NULL OR p.name = @ProcedureName)
-  AND CASE
-        WHEN UPPER(m.definition) LIKE N''%SP_EXECUTESQL%'' THEN 1
-        WHEN CHARINDEX(N''EXEC'', UPPER(m.definition)) = 0 THEN 0
-        WHEN CHARINDEX(N''--'', m.definition) > 0 OR CHARINDEX(N''/*'', m.definition) > 0 THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXEC(%'' THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXECUTE(%'' THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXEC@%'' THEN 1
-        WHEN REPLACE(REPLACE(REPLACE(REPLACE(UPPER(m.definition), CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), N'' '', N'''') LIKE N''%EXECUTE@%'' THEN 1
-        ELSE 0
-      END = 1'
+  AND EXISTS (
+        SELECT 1
+        FROM ' + @QuotedDatabase + N'.sys.parameters AS par
+        WHERE par.object_id = p.object_id
+          AND par.parameter_id > 0
+          AND par.is_output = 0)
+  AND (m.definition LIKE N''%EXEC%'' OR m.definition LIKE N''%SP_EXECUTESQL%'')'
 EXEC sys.sp_executesql @Sql, N'@SchemaName sysname, @ProcedureName sysname', @SchemaName = @SchemaName, @ProcedureName = @ProcedureName
+
+DECLARE LoadCursor CURSOR LOCAL FAST_FORWARD FOR
+SELECT ObjectId, SchemaName, ProcedureName, Definition FROM #LoadBuf
+OPEN LoadCursor
+FETCH NEXT FROM LoadCursor INTO @ObjectId, @Schema, @Proc, @Definition
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @MaybeDynamic = 0
+    IF @Definition IS NOT NULL AND CHARINDEX(N'SP_EXECUTESQL', @Definition) > 0
+        SET @MaybeDynamic = 1
+    ELSE IF @Definition IS NOT NULL AND CHARINDEX(N'EXEC', @Definition) > 0
+    BEGIN
+        SET @DefLen = CONVERT(int, DATALENGTH(@Definition) / 2)
+        SET @SearchFrom = 1
+        SET @NextExec = 0
+        SET @NextExecute = 0
+        SET @NoExec = 0
+        SET @NoExecute = 0
+        WHILE @MaybeDynamic = 0 AND @SearchFrom <= @DefLen
+        BEGIN
+            IF @NoExec = 0 AND (@NextExec = 0 OR @NextExec < @SearchFrom)
+            BEGIN
+                SET @NextExec = CHARINDEX(N'EXEC', @Definition, @SearchFrom)
+                IF @NextExec = 0 SET @NoExec = 1
+            END
+            IF @NoExecute = 0 AND (@NextExecute = 0 OR @NextExecute < @SearchFrom)
+            BEGIN
+                SET @NextExecute = CHARINDEX(N'EXECUTE', @Definition, @SearchFrom)
+                IF @NextExecute = 0 SET @NoExecute = 1
+            END
+            SET @ExecPos = CASE WHEN @NoExec = 1 THEN 0 ELSE @NextExec END
+            SET @ExecutePos = CASE WHEN @NoExecute = 1 THEN 0 ELSE @NextExecute END
+            IF @ExecPos = 0 AND @ExecutePos = 0 BREAK
+            IF @ExecutePos > 0 AND (@ExecPos = 0 OR @ExecutePos <= @ExecPos)
+            BEGIN
+                SET @ExecPos = @ExecutePos
+                SET @KeywordLen = 7
+            END
+            ELSE
+                SET @KeywordLen = 4
+            SET @PrevChar = CASE WHEN @ExecPos > 1 THEN SUBSTRING(@Definition, @ExecPos - 1, 1) ELSE N' ' END
+            SET @AfterChar = CASE WHEN @ExecPos + @KeywordLen <= @DefLen THEN SUBSTRING(@Definition, @ExecPos + @KeywordLen, 1) ELSE N' ' END
+            IF @PrevChar LIKE N'[A-Z0-9_@#]' OR @AfterChar LIKE N'[A-Z0-9_]'
+            BEGIN
+                SET @SearchFrom = @ExecPos + 1
+                CONTINUE
+            END
+            SET @CursorPos = @ExecPos + @KeywordLen
+            WHILE @CursorPos <= @DefLen
+            BEGIN
+                SET @ch = SUBSTRING(@Definition, @CursorPos, 1)
+                SET @nxt = CASE WHEN @CursorPos < @DefLen THEN SUBSTRING(@Definition, @CursorPos + 1, 1) ELSE N'' END
+                IF @ch IN (N' ', CHAR(9), CHAR(10), CHAR(13))
+                    SET @CursorPos += 1
+                ELSE IF @ch = N'-' AND @nxt = N'-'
+                BEGIN
+                    SET @NlPos = CHARINDEX(CHAR(10), @Definition, @CursorPos + 2)
+                    IF @NlPos = 0 SET @CursorPos = @DefLen + 1 ELSE SET @CursorPos = @NlPos + 1
+                END
+                ELSE IF @ch = N'/' AND @nxt = N'*'
+                BEGIN
+                    SET @ClosePos = CHARINDEX(N'*/', @Definition, @CursorPos + 2)
+                    IF @ClosePos = 0 SET @CursorPos = @DefLen + 1 ELSE SET @CursorPos = @ClosePos + 2
+                END
+                ELSE BREAK
+            END
+            IF @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) = N'('
+                SET @MaybeDynamic = 1
+            ELSE IF @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) = N'@'
+            BEGIN
+                SET @CursorPos += 1
+                WHILE @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) LIKE N'[A-Z0-9_@#]' SET @CursorPos += 1
+                WHILE @CursorPos <= @DefLen AND SUBSTRING(@Definition, @CursorPos, 1) IN (N' ', CHAR(9), CHAR(10), CHAR(13)) SET @CursorPos += 1
+                IF @CursorPos > @DefLen OR SUBSTRING(@Definition, @CursorPos, 1) <> N'='
+                    SET @MaybeDynamic = 1
+                ELSE
+                    SET @SearchFrom = @ExecPos + @KeywordLen
+            END
+            ELSE
+                SET @SearchFrom = @ExecPos + @KeywordLen
+        END
+    END
+    IF @MaybeDynamic = 1
+        INSERT INTO #Procs (ObjectId, SchemaName, ProcedureName, Definition)
+        VALUES (@ObjectId, @Schema, @Proc, @Definition)
+    FETCH NEXT FROM LoadCursor INTO @ObjectId, @Schema, @Proc, @Definition
+END
+CLOSE LoadCursor
+DEALLOCATE LoadCursor
+DROP TABLE #LoadBuf
 
 SET @Sql = N'
 INSERT INTO #Params (ObjectId, ParamName, TypeName, IsStringType)
@@ -404,6 +514,8 @@ BEGIN
         RAISERROR(@ProgressMsg, 0, 1) WITH NOWAIT
     END
     IF @Definition IS NULL OR LEN(@Definition) = 0
+        GOTO NextProc
+    IF NOT EXISTS (SELECT 1 FROM #Params WHERE ObjectId = @ObjectId)
         GOTO NextProc
 
     SET @Definition = REPLACE(REPLACE(REPLACE(@Definition, CHAR(13) + CHAR(10), CHAR(10)), CHAR(13), CHAR(10)), CHAR(9), N' ')
@@ -1217,6 +1329,12 @@ BEGIN
             SET @SearchFrom = @ExecPos + @KeywordLen
             CONTINUE
         END
+        IF NOT EXISTS (SELECT 1 FROM #Params WHERE ObjectId = @ObjectId AND CHARINDEX(UPPER(ParamName), @ScanUpper) > 0)
+           AND NOT EXISTS (SELECT 1 FROM #Aliases WHERE CHARINDEX(LocalName, @ScanUpper) > 0)
+        BEGIN
+            SET @SearchFrom = @ExecPos + @KeywordLen
+            CONTINUE
+        END
 
         SET @Matched = N''
         SET @StringUnescaped = 0
@@ -1224,9 +1342,8 @@ BEGIN
         SET @NonStringHit = 0
         SET @QuoteNameGuard = 0
         SET @ReplaceGuard = 0
-        SET @LocalHit = 0
         SET @ScanCacheHit = 0
-        SELECT @Matched = Matched, @StringUnescaped = StringUnescaped, @StringEscaped = StringEscaped, @NonStringHit = NonStringHit, @LocalHit = LocalHit, @ScanCacheHit = 1
+        SELECT @Matched = Matched, @StringUnescaped = StringUnescaped, @StringEscaped = StringEscaped, @NonStringHit = NonStringHit, @ScanCacheHit = 1
         FROM #ScanCache WHERE ScanText = @ScanText
         IF @ScanCacheHit = 0
         BEGIN
@@ -1302,25 +1419,8 @@ BEGIN
             CLOSE HitCursor
             DEALLOCATE HitCursor
 
-            IF @HasConcat = 1 AND @Matched = N''
-            BEGIN
-                SET @SearchFrom = 1
-                WHILE @SearchFrom <= LEN(@ScanUpper)
-                BEGIN
-                    SET @AssignPos = CHARINDEX(N'@', @ScanUpper, @SearchFrom)
-                    IF @AssignPos = 0 BREAK
-                    SET @TokenStart = @AssignPos
-                    SET @CursorPos = @AssignPos + 1
-                    WHILE @CursorPos <= LEN(@ScanUpper) AND SUBSTRING(@ScanUpper, @CursorPos, 1) LIKE N'[A-Z0-9_@#]' SET @CursorPos += 1
-                    SET @Token = SUBSTRING(@ScanUpper, @TokenStart, @CursorPos - @TokenStart)
-                    IF @Token <> N'' AND (@SqlVar IS NULL OR @Token <> UPPER(@SqlVar))
-                       AND NOT EXISTS (SELECT 1 FROM #Params WHERE ObjectId = @ObjectId AND UPPER(ParamName) = @Token)
-                        SET @LocalHit = 1
-                    SET @SearchFrom = @CursorPos
-                END
-            END
-            INSERT INTO #ScanCache (ScanText, Matched, StringUnescaped, StringEscaped, NonStringHit, LocalHit)
-            VALUES (@ScanText, ISNULL(@Matched, N''), @StringUnescaped, @StringEscaped, @NonStringHit, @LocalHit)
+            INSERT INTO #ScanCache (ScanText, Matched, StringUnescaped, StringEscaped, NonStringHit)
+            VALUES (@ScanText, ISNULL(@Matched, N''), @StringUnescaped, @StringEscaped, @NonStringHit)
         END
 
         SET @Criticality = NULL
@@ -1370,20 +1470,7 @@ BEGIN
             SET @CritRank = 1
             SET @FindingReason = N'Dynamic SQL concatenates an input parameter, and the matched parameter is guarded with QUOTENAME.'
         END
-        ELSE IF @HasConcat = 1 AND (@LocalHit = 1 OR @ExecKind IN ('EXEC_PAREN', 'EXEC_VAR'))
-        BEGIN
-            SET @Criticality = 'Medium'
-            SET @CritRank = 2
-            SET @FindingReason = N'Dynamic SQL is concatenated with a local variable or unknown expression. Review whether caller-controlled values can reach this string.'
-        END
-        ELSE IF @ExecKind IN ('EXEC_PAREN', 'EXEC_VAR') OR (@HasSpExecuteSql = 1 AND @HasParamList = 0)
-        BEGIN
-            SET @Criticality = 'Low'
-            SET @CritRank = 1
-            SET @FindingReason = N'Dynamic SQL is executed without a detected input-parameter concatenation. Prefer sys.sp_executesql even when the current text looks static.'
-        END
-
-        IF @Criticality IS NOT NULL AND @CritRank >= @MinRank
+        IF @Matched <> N'' AND @Criticality IS NOT NULL AND @CritRank >= @MinRank
         BEGIN
             SET @LineNumber = 1 + LEN(SUBSTRING(@Definition, 1, @ExecPos - 1)) - LEN(REPLACE(SUBSTRING(@Definition, 1, @ExecPos - 1), CHAR(10), N''))
             SET @Snippet = LEFT(LTRIM(RTRIM(REPLACE(REPLACE(SUBSTRING(@Definition, @ExecPos, 400), CHAR(10), N' '), CHAR(9), N' '))), 400)

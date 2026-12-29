@@ -6,7 +6,7 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 |-----------|------|-------------|
 | `dbo.dbaHelp` | `dbaHelp.sql` | Lists the 2027 procedures, installation status, and how to call each one. |
 | `dbo.AnalyzeQueryStore` | `AnalyzeQueryStore.sql` | Analyzes Query Store on a target database for recent duration, CPU, reads, waits, and plan changes. |
-| `dbo.FindInjectionPoints` | `FindInjectionPoints.sql` | Scans stored procedures for injectable dynamic SQL and ranks each finding. |
+| `dbo.FindInjectionPoints` | `FindInjectionPoints.sql` | Scans stored procedures that have input parameters for dynamic SQL that concatenates an input parameter, then ranks each finding. |
 | `dbo.FixInjectionPoints` | `FixInjectionPoints.sql` | Rewrites one stored procedure to replace concatenated EXEC/EXECUTE SQL with parameterized `sp_executesql`. |
 | `dbo.FindAudits` | `FindAudits.sql` | Lists configured SQL Server Audits and available `.sqlaudit` files on disk. |
 | `dbo.ExamineAudits` | `ExamineAudits.sql` | Summarizes or lists records from a SQL Server audit file, folder, or wildcard path. |
