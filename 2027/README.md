@@ -17,6 +17,7 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.ShowLoginActivity` | `ShowLoginActivity.sql` | Searches traces, audits, Extended Events, error logs, live sessions, and login metadata for proof of logins for one login name. Default window is 7 days; `@StartDate` / `@EndDate` set an explicit range. |
 | `dbo.AnalyzeStatistics` | `AnalyzeStatistics.sql` | Read-only statistics diagnostic for stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries. Uses Query Store when available and otherwise the plan cache. Recommends `UPDATE STATISTICS` without executing it. |
 | `dbo.AnalyzeStatistics2012` | `AnalyzeStatistics2012.sql` | Same read-only statistics diagnostic for SQL Server 2012 and later. Uses the plan cache and `DBCC SHOW_STATISTICS`. This is the 2012+ procedure; `dbo.AnalyzeStatistics` remains the 2019+ version. |
+| `dbo.Now` | `Now.sql` | Snapshot of current instance activity: active sessions, head blockers and blocking chains, the submitted batch, the SQL currently running, and pending file I/O. |
 
 ## ShowLoginActivity
 
@@ -55,3 +56,15 @@ EXEC dbo.AnalyzeStatistics2012 @Database = N'YourDatabase', @QuerySource = 'none
 ```
 
 Default result sets match `dbo.AnalyzeStatistics`: settings, a finding summary, ranked findings with a ready-to-run `UPDATE STATISTICS` statement, and query performance. Query analysis uses the plan cache only. `@QuerySource = 'none'` skips query analysis. `@QueryId` is not supported. Histograms come from `DBCC SHOW_STATISTICS` for a bounded candidate set. `sys.dm_db_stats_properties` requires SQL Server 2012 SP1; on 2012 RTM the procedure falls back to `STATS_DATE` and `STAT_HEADER`. Compatibility level below 130 uses the legacy auto-update threshold. The procedure creates and runs at database compatibility level 100. Generated `UPDATE STATISTICS` text does not use `PERSIST_SAMPLE_PERCENT`. Durations are reported in seconds. The procedure does not update statistics.
+
+## Now
+
+```sql
+EXEC dbo.Now;
+EXEC dbo.Now @Database = N'YourDatabase';
+EXEC dbo.Now @IncludeSleeping = 1;
+EXEC dbo.Now @Print = 1;
+EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;
+```
+
+`EXEC dbo.Now` with no parameters returns five result sets: snapshot summary, blocking chains, session activity, current statement plus batch and input buffer, and pending file I/O. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or `@IncludeSleeping = 1`. `@Database` limits the snapshot and still includes related blockers. Default output is result sets; `@Print = 1` adds summary banners. The three-second wait after blocking is off unless `@WaitIfBlocked = 1`. Durations are reported in seconds. The procedure creates and runs at database compatibility level 100. `Procedures/Now.sql` remains the SQL Server 2012 variant.

@@ -99,6 +99,12 @@ AS
 --               that uses the plan cache and DBCC SHOW_STATISTICS instead of Query Store and
 --               sys.dm_db_stats_histogram.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.9
+-- Date Revised: December 29, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.Now, the SQL Server 2019+ current-activity snapshot for active
+--               sessions, blocking chains, running SQL, input buffers, and pending file I/O.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -238,7 +244,12 @@ VALUES
      N'Read-only statistics diagnostic for SQL Server 2012 and later. Reports stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries from the plan cache. Does not update statistics.',
      N'@Database sysname, @SchemaName sysname = NULL, @TableName sysname = NULL, @ProcedureName sysname = NULL, @QuerySource varchar(20) = ''auto'', @Days int = 7, @Level varchar(20) = ''default'', @TopN int = 50, @CheckAscendingKey bit = 1',
      N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'';',
-     N'@Database is required. Optional @SchemaName / @TableName or @ProcedureName narrow the scan. @QuerySource is auto, plancache, or none; auto and plancache both use the plan cache, which only covers plans currently cached. Query Store and @QueryId are not used. @Days defaults to 7. @Level is default or detailed. @TopN defaults to 50 and is capped at 500. @CheckAscendingKey defaults to 1. Histograms are read with DBCC SHOW_STATISTICS. sys.dm_db_stats_properties needs SQL Server 2012 SP1. Duration values are reported in seconds. Requires SQL Server 2012 (11.x) or later.')
+     N'@Database is required. Optional @SchemaName / @TableName or @ProcedureName narrow the scan. @QuerySource is auto, plancache, or none; auto and plancache both use the plan cache, which only covers plans currently cached. Query Store and @QueryId are not used. @Days defaults to 7. @Level is default or detailed. @TopN defaults to 50 and is capped at 500. @CheckAscendingKey defaults to 1. Histograms are read with DBCC SHOW_STATISTICS. sys.dm_db_stats_properties needs SQL Server 2012 SP1. Duration values are reported in seconds. Requires SQL Server 2012 (11.x) or later.'),
+    (14, N'dbo', N'Now', N'Monitoring',
+     N'Snapshot of current instance activity: active sessions, head blockers and blocking chains, the submitted batch, the SQL currently running, and pending file I/O.',
+     N'@Database sysname = NULL, @IncludeSleeping bit = 0, @Print bit = 0, @WaitIfBlocked bit = 0, @WaitSeconds tinyint = 3',
+     N'EXEC dbo.Now;',
+     N'EXEC dbo.Now with no parameters works. @Database limits the snapshot to one database and still walks related blockers. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or @IncludeSleeping = 1. Default output is result sets; @Print = 1 adds summary banners. @WaitIfBlocked defaults to 0. Durations are reported in seconds. Requires VIEW SERVER STATE.')
 ;
 
 INSERT INTO @Usage
@@ -295,7 +306,12 @@ VALUES
     (N'AnalyzeStatistics2012', 2, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @SchemaName = N''dbo'', @TableName = N''Orders'', @Level = ''detailed'';'),
     (N'AnalyzeStatistics2012', 3, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @ProcedureName = N''dbo.SlowReport'', @Days = 7;'),
     (N'AnalyzeStatistics2012', 4, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @QuerySource = ''plancache'';'),
-    (N'AnalyzeStatistics2012', 5, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @QuerySource = ''none'';')
+    (N'AnalyzeStatistics2012', 5, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @QuerySource = ''none'';'),
+    (N'Now', 1, N'EXEC dbo.Now;'),
+    (N'Now', 2, N'EXEC dbo.Now @Database = N''YourDatabase'';'),
+    (N'Now', 3, N'EXEC dbo.Now @IncludeSleeping = 1;'),
+    (N'Now', 4, N'EXEC dbo.Now @Print = 1;'),
+    (N'Now', 5, N'EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;')
 ;
 
 DECLARE @Matches TABLE
