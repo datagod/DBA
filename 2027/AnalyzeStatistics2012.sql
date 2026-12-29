@@ -76,6 +76,15 @@ AS
 --               Ascending-key findings require a confirmed current max beyond the last histogram
 --               step. sys.dm_db_stats_properties is used when present (SQL Server 2012 SP1+).
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.1
+-- Date Revised: December 29, 2026
+-- Author:       William McEvoy
+-- Reason:       Removed TRY_CONVERT so the procedure creates and runs at compatibility level 100.
+--               TRY_CONVERT is unavailable below compatibility level 110. Unconvertible and
+--               out-of-range values are skipped without aborting the procedure or the other
+--               checks. The script reports success only when the procedure exists. Parameters
+--               and result sets are unchanged.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
 SET DEADLOCK_PRIORITY LOW
@@ -142,7 +151,12 @@ DECLARE
     @HeaderRows              bigint,
     @HeaderSampled           bigint,
     @HeaderSteps             int,
-    @HeaderUnfiltered        bigint
+    @HeaderUnfiltered        bigint,
+    @PlanHandle              varbinary(64),
+    @QuerySeq                int,
+    @HistBaseType            varchar(30),
+    @ConvNum                 decimal(38, 10),
+    @ConvDate                datetime
 SET @StartedAt = GETDATE()
 SET @ProductVersion = CAST(SERVERPROPERTY('ProductVersion') AS varchar(30))
 SET @MajorVersion = CONVERT(tinyint, LEFT(@ProductVersion, NULLIF(CHARINDEX('.', @ProductVersion), 0) - 1))
@@ -577,7 +591,7 @@ BEGIN
                     SELECT 1
                       FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa
                      WHERE pa.attribute = N''dbid''
-                       AND TRY_CONVERT(int, pa.value) = @DatabaseId)
+                       AND CASE WHEN SQL_VARIANT_PROPERTY(pa.value, ''BaseType'') IN (''tinyint'', ''smallint'', ''int'', ''bigint'', ''decimal'', ''numeric'') THEN CONVERT(int, pa.value) ELSE NULL END = @DatabaseId)
            )
        AND (@ProcObjectId IS NULL OR st.objectid = @ProcObjectId)
      ORDER BY qs.max_elapsed_time DESC, qs.total_elapsed_time DESC'
@@ -683,19 +697,40 @@ BEGIN
             ON (q.QueryHash IS NOT NULL AND CONVERT(varchar(20), r.QueryHash, 1) = q.QueryHash)
             OR (q.QueryHash IS NULL AND r.ObjectID = q.ObjectID)
          WHERE q.QuerySource = 'plancache'
+        IF OBJECT_ID('tempdb..#PcPlanXml') IS NOT NULL DROP TABLE #PcPlanXml
+        CREATE TABLE #PcPlanXml
+        (
+            QuerySeq    int            NOT NULL,
+            PlanHandle  varbinary(64)  NOT NULL,
+            PlanXml     xml            NOT NULL,
+            PRIMARY KEY (QuerySeq, PlanHandle)
+        )
+        WHILE EXISTS (SELECT 1 FROM #PcPlan)
+        BEGIN
+            SELECT TOP (1) @QuerySeq = QuerySeq, @PlanHandle = PlanHandle
+              FROM #PcPlan
+             ORDER BY QuerySeq, PlanHandle
+            BEGIN TRY
+                INSERT INTO #PcPlanXml (QuerySeq, PlanHandle, PlanXml)
+                SELECT @QuerySeq, @PlanHandle, CONVERT(xml, qp.query_plan)
+                  FROM sys.dm_exec_query_plan(@PlanHandle) AS qp
+                 WHERE qp.query_plan IS NOT NULL
+            END TRY
+            BEGIN CATCH
+                DELETE FROM #PcPlanXml WHERE QuerySeq = @QuerySeq AND PlanHandle = @PlanHandle
+            END CATCH
+            DELETE FROM #PcPlan WHERE QuerySeq = @QuerySeq AND PlanHandle = @PlanHandle
+        END
         SET @Sql = N'
         ;WITH XMLNAMESPACES (DEFAULT ''http://schemas.microsoft.com/sqlserver/2004/07/showplan'')
         INSERT INTO #QsTables (QuerySeq, SchemaName, TableName)
         SELECT DISTINCT
-            p.QuerySeq,
+            x.QuerySeq,
             SchemaName = REPLACE(REPLACE(ISNULL(n.value(''@Schema'', ''sysname''), N''dbo''), N''['', N''''), N'']'', N''''),
             TableName  = REPLACE(REPLACE(n.value(''@Table'', ''sysname''), N''['', N''''), N'']'', N'''')
-          FROM #PcPlan AS p
-         CROSS APPLY sys.dm_exec_query_plan(p.PlanHandle) AS qp
-         CROSS APPLY (SELECT PlanXml = TRY_CONVERT(xml, qp.query_plan)) AS x
+          FROM #PcPlanXml AS x
          CROSS APPLY x.PlanXml.nodes(''//Object[@Table]'') AS t(n)
-         WHERE x.PlanXml IS NOT NULL
-           AND n.value(''@Table'', ''sysname'') IS NOT NULL
+         WHERE n.value(''@Table'', ''sysname'') IS NOT NULL
            AND n.value(''@Table'', ''sysname'') NOT LIKE N''#%'''
         BEGIN TRY
             EXEC sys.sp_executesql @Sql
@@ -1056,18 +1091,37 @@ BEGIN
               FROM #DbccHist
              ORDER BY StepNumber DESC
             SET @LastKeyText = CONVERT(nvarchar(200), @LastKey)
+            SET @HistBaseType = CONVERT(varchar(30), SQL_VARIANT_PROPERTY(@LastKey, 'BaseType'))
+            SET @ConvDate = NULL
+            SET @ConvNum = NULL
+            IF @HistBaseType IN ('date', 'datetime', 'datetime2', 'smalldatetime', 'datetimeoffset')
+            BEGIN
+                BEGIN TRY
+                    SET @ConvDate = CONVERT(datetime, @LastKey)
+                END TRY
+                BEGIN CATCH
+                    SET @ConvDate = NULL
+                END CATCH
+            END
+            IF @HistBaseType IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric', 'money', 'smallmoney')
+                SET @ConvNum = CONVERT(decimal(38, 10), @LastKey)
+            IF @HistBaseType IN ('float', 'real')
+            BEGIN
+                BEGIN TRY
+                    SET @ConvNum = CONVERT(decimal(38, 10), CONVERT(float, @LastKey))
+                END TRY
+                BEGIN CATCH
+                    SET @ConvNum = NULL
+                END CATCH
+            END
             UPDATE #Stats
                SET HistogramLastKey     = @LastKeyText,
-                   HistogramKeyBaseType = CONVERT(varchar(30), SQL_VARIANT_PROPERTY(@LastKey, 'BaseType')),
+                   HistogramKeyBaseType = @HistBaseType,
                    MaxEqualRows         = CONVERT(bigint, @MaxEqualRows),
                    MaxStepPercent       = CASE WHEN StatsRows > 0 THEN CAST(@MaxEqualRows * 100.0 / StatsRows AS decimal(9, 2)) ELSE NULL END,
                    SkewRatio            = CASE WHEN @AvgEqualRows > 0 THEN CAST(@MaxEqualRows * 1.0 / @AvgEqualRows AS decimal(18, 2)) ELSE NULL END,
-                   HistogramLastKeyDate = CASE WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(@LastKey, 'BaseType')) IN ('date', 'datetime', 'datetime2', 'smalldatetime', 'datetimeoffset') THEN CONVERT(datetime, @LastKey) ELSE NULL END,
-                   HistogramLastKeyNum  = CASE
-                                              WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(@LastKey, 'BaseType')) IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric', 'money', 'smallmoney') THEN CONVERT(decimal(38, 10), @LastKey)
-                                              WHEN CONVERT(varchar(30), SQL_VARIANT_PROPERTY(@LastKey, 'BaseType')) IN ('float', 'real') THEN TRY_CONVERT(decimal(38, 10), CONVERT(float, @LastKey))
-                                              ELSE NULL
-                                          END
+                   HistogramLastKeyDate = @ConvDate,
+                   HistogramLastKeyNum  = @ConvNum
              WHERE ObjectId = @WorkObjectId AND StatsId = @WorkStatsId
             UPDATE #Stats
                SET HistogramLastKey = CONVERT(nvarchar(30), HistogramLastKeyDate, 126)
@@ -1086,12 +1140,38 @@ BEGIN
       FROM #Stats AS s
      WHERE s.IsIdentity = 1
        AND s.LeadingColumn IS NOT NULL
-    UPDATE s
-       SET AscendingBeyond = CASE WHEN TRY_CONVERT(decimal(38, 10), s.CurrentMaxValue) > s.HistogramLastKeyNum THEN 1 ELSE 0 END
+    IF OBJECT_ID('tempdb..#IdentNeed') IS NOT NULL DROP TABLE #IdentNeed
+    CREATE TABLE #IdentNeed
+    (
+        CheckId             int            NOT NULL IDENTITY(1, 1) PRIMARY KEY,
+        ObjectId            int            NOT NULL,
+        StatsId             int            NOT NULL,
+        CurrentMaxValue     nvarchar(200)  NULL,
+        HistogramLastKeyNum decimal(38, 10) NOT NULL
+    )
+    INSERT INTO #IdentNeed (ObjectId, StatsId, CurrentMaxValue, HistogramLastKeyNum)
+    SELECT s.ObjectId, s.StatsId, s.CurrentMaxValue, s.HistogramLastKeyNum
       FROM #Stats AS s
      WHERE s.HistogramLastKeyNum IS NOT NULL
        AND s.CurrentMaxSource = 'IDENT_CURRENT'
-       AND TRY_CONVERT(decimal(38, 10), s.CurrentMaxValue) IS NOT NULL
+    SELECT @CheckId = MIN(CheckId), @CheckMaxId = MAX(CheckId) FROM #IdentNeed
+    WHILE @CheckId IS NOT NULL AND @CheckId <= ISNULL(@CheckMaxId, 0)
+    BEGIN
+        SELECT @WorkObjectId = ObjectId, @WorkStatsId = StatsId, @MaxOut = LEFT(CurrentMaxValue, 100)
+          FROM #IdentNeed
+         WHERE CheckId = @CheckId
+        BEGIN TRY
+            SET @ConvNum = CONVERT(decimal(38, 10), @MaxOut)
+            IF @ConvNum IS NOT NULL
+                UPDATE #Stats
+                   SET AscendingBeyond = CASE WHEN @ConvNum > HistogramLastKeyNum THEN 1 ELSE 0 END
+                 WHERE ObjectId = @WorkObjectId AND StatsId = @WorkStatsId
+        END TRY
+        BEGIN CATCH
+            SET @ConvNum = NULL
+        END CATCH
+        SET @CheckId = @CheckId + 1
+    END
 END
 IF @CheckAscendingKey = 1 AND @HistogramReadable = 1
 BEGIN
@@ -1143,12 +1223,26 @@ BEGIN
         BEGIN TRY
             EXEC sys.sp_executesql @MaxSql, N'@MaxOut nvarchar(100) OUTPUT', @MaxOut = @MaxOut OUTPUT
             SET @AscChecks = @AscChecks + 1
+            SET @ConvDate = NULL
+            SET @ConvNum = NULL
+            BEGIN TRY
+                SET @ConvDate = CONVERT(datetime, @MaxOut, 126)
+            END TRY
+            BEGIN CATCH
+                SET @ConvDate = NULL
+            END CATCH
+            BEGIN TRY
+                SET @ConvNum = CONVERT(decimal(38, 10), @MaxOut)
+            END TRY
+            BEGIN CATCH
+                SET @ConvNum = NULL
+            END CATCH
             UPDATE #Stats
                SET CurrentMaxValue  = @MaxOut,
                    CurrentMaxSource = 'INDEX_SEEK',
                    AscendingBeyond  = CASE
-                                          WHEN HistogramLastKeyDate IS NOT NULL AND TRY_CONVERT(datetime, @MaxOut, 126) > HistogramLastKeyDate THEN 1
-                                          WHEN HistogramLastKeyNum IS NOT NULL AND TRY_CONVERT(decimal(38, 10), @MaxOut) > HistogramLastKeyNum THEN 1
+                                          WHEN HistogramLastKeyDate IS NOT NULL AND @ConvDate > HistogramLastKeyDate THEN 1
+                                          WHEN HistogramLastKeyNum IS NOT NULL AND @ConvNum > HistogramLastKeyNum THEN 1
                                           ELSE 0
                                       END,
                    AscendingUnconfirmed = 0
@@ -1649,5 +1743,8 @@ SET TRANSACTION ISOLATION LEVEL READ COMMITTED
 RETURN 0
 GO
 
-PRINT 'Procedure created successfully.'
+IF OBJECT_ID('dbo.AnalyzeStatistics2012') IS NOT NULL
+    PRINT 'Procedure created successfully.'
+ELSE
+    PRINT 'Procedure NOT created.'
 GO
