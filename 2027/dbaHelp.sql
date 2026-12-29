@@ -1,0 +1,402 @@
+/*
+  dbaHelp.sql
+  2027 Advanced Procedures
+
+  Requires SQL Server 2019 (15.x) or later on the instance.
+
+  Deploy to the tool database, then execute:
+    EXEC dbo.dbaHelp;
+    EXEC dbo.dbaHelp @ProcedureName = N'dbaHelp';
+    EXEC dbo.dbaHelp @Search = N'help';
+
+  Lists the 2027 advanced procedures, what each one is for, whether it is
+  installed in the current database, and how to call it. Pass @ProcedureName
+  for full details, usage examples, and live sys.parameters metadata. Pass
+  @Search to filter by keyword across name, category, or description.
+*/
+
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+IF OBJECT_ID('dbo.dbaHelp') IS NOT NULL
+BEGIN
+    PRINT 'Dropping: dbaHelp'
+    DROP PROCEDURE dbo.dbaHelp
+END
+GO
+
+PRINT 'Creating: dbaHelp'
+GO
+
+CREATE PROCEDURE dbo.dbaHelp
+(
+    @ProcedureName sysname       = NULL,
+    @Search        nvarchar(100) = NULL
+)
+AS
+---------------------------------------------------------------------------------------------------
+-- Date Created: December 27, 2026
+-- Author:       William McEvoy
+-- Description:  Catalog of the 2027 advanced procedures. With no arguments, returns a grid of
+--               registered procedures, category, description, installation status, and example
+--               EXEC calls. @ProcedureName returns full details, usage examples, and live
+--               sys.parameters metadata. @Search filters by keyword across name, category, or
+--               description. Installation status is read from sys.procedures in the current
+--               database. Requires SQL Server 2019 (15.x) or later. Does not list procedures
+--               outside the 2027 catalog.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.0
+-- Date Revised: December 27, 2026
+-- Author:       William McEvoy
+-- Reason:       Initial release.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.1
+-- Date Revised: December 27, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered all 8 new 2027 procedures in the catalog.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.2
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.DefineExtendedEvent, which generates Extended Events session DDL
+--               for SQL statements, logins, and logouts without executing that DDL.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.3
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.ShowLoginActivity.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.4
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Documented ShowLoginActivity date-range parameters, the 7-day default window,
+--               and per-source elapsed seconds.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.5
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Documented FindInjectionPoints progress messages and the optional @ShowProgress
+--               parameter. Finding rows and existing parameters are unchanged.
+---------------------------------------------------------------------------------------------------
+SET NOCOUNT ON
+
+DECLARE
+    @MajorVersion   tinyint,
+    @SchemaFilter   sysname,
+    @NameFilter     sysname,
+    @MatchCount     int,
+    @DetailSchema   sysname,
+    @DetailName     sysname,
+    @DetailObjectId int,
+    @HowToCall      nvarchar(400)
+
+SET @MajorVersion = CONVERT(tinyint,
+    LEFT(CAST(SERVERPROPERTY('ProductVersion') AS varchar(30)),
+         NULLIF(CHARINDEX('.', CAST(SERVERPROPERTY('ProductVersion') AS varchar(30))), 0) - 1))
+
+IF @MajorVersion < 15
+BEGIN
+    RAISERROR('dbaHelp requires SQL Server 2019 (15.x) or later. This instance is version %d.', 16, 1, @MajorVersion)
+    RETURN
+END
+
+IF @ProcedureName IS NOT NULL
+BEGIN
+    SET @ProcedureName = REPLACE(REPLACE(LTRIM(RTRIM(@ProcedureName)), N'[', N''), N']', N'')
+    IF @ProcedureName = N''
+        SET @ProcedureName = NULL
+END
+
+IF @Search IS NOT NULL
+BEGIN
+    SET @Search = LTRIM(RTRIM(@Search))
+    IF @Search = N''
+        SET @Search = NULL
+    ELSE IF CHARINDEX(N'%', @Search) = 0 AND CHARINDEX(N'[', @Search) = 0
+        SET @Search = N'%' + @Search + N'%'
+END
+
+SET @SchemaFilter = NULL
+SET @NameFilter = @ProcedureName
+
+IF @ProcedureName IS NOT NULL
+   AND CHARINDEX(N'.', @ProcedureName) > 0
+   AND CHARINDEX(N'%', @ProcedureName) = 0
+   AND CHARINDEX(N'[', @ProcedureName) = 0
+BEGIN
+    SET @SchemaFilter = PARSENAME(@ProcedureName, 2)
+    SET @NameFilter = PARSENAME(@ProcedureName, 1)
+END
+
+DECLARE @Catalog TABLE
+(
+    SortOrder     int            NOT NULL PRIMARY KEY,
+    SchemaName    sysname        NOT NULL,
+    ProcedureName sysname        NOT NULL,
+    Category      nvarchar(40)   NOT NULL,
+    Description   nvarchar(400)  NOT NULL,
+    Parameters    nvarchar(500)  NOT NULL,
+    HowToCall     nvarchar(400)  NOT NULL,
+    Notes         nvarchar(1000) NULL
+)
+
+DECLARE @Usage TABLE
+(
+    ProcedureName sysname       NOT NULL,
+    ExampleOrder  int           NOT NULL,
+    ExampleCall   nvarchar(400) NOT NULL,
+    PRIMARY KEY (ProcedureName, ExampleOrder)
+)
+
+INSERT INTO @Catalog
+(
+    SortOrder, SchemaName, ProcedureName, Category, Description, Parameters, HowToCall, Notes
+)
+VALUES
+    (1, N'dbo', N'dbaHelp', N'Help',
+     N'Lists 2027 advanced procedures, explains what each is for, and shows how to call them.',
+     N'@ProcedureName sysname = NULL, @Search nvarchar(100) = NULL',
+     N'EXEC dbo.dbaHelp;',
+     N'Pass @ProcedureName for full details and live sys.parameters metadata. Pass @Search to filter by keyword across name, category, or description.'),
+    (2, N'dbo', N'AnalyzeQueryStore', N'Performance',
+     N'Analyzes Query Store on a target database for the past @Days. Default level returns configuration, totals, top queries, waits, and multi-plan or regressed queries. Detailed adds per-plan metrics, plan regression, wait detail, and a workload trend.',
+     N'@Database sysname, @Days int = 7, @Level varchar(20) = ''default'', @TopN int = 25',
+     N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'';',
+     N'@Database is required. Query Store must be enabled and READ_WRITE or READ_ONLY. @Days must be 1 or greater. @Level is default or detailed. @TopN defaults to 25 and is capped at 500. Duration, CPU, and wait times are reported in seconds.'),
+    (3, N'dbo', N'FindInjectionPoints', N'Security',
+     N'Scans stored procedures in a target database for injectable dynamic SQL. Reports EXEC/EXECUTE concatenations and unparameterized sp_executesql calls, ranks each finding, and recommends parameterized sp_executesql.',
+     N'@Database sysname = NULL, @SchemaName sysname = NULL, @ProcedureName sysname = NULL, @MinCriticality varchar(20) = NULL, @ShowProgress bit = 1',
+     N'EXEC dbo.FindInjectionPoints;',
+     N'@Database defaults to the current database. @MinCriticality is Critical, High, Medium, Low, or NULL. @ShowProgress defaults to 1 and writes scan progress to the client Messages tab, including candidate count versus total procedures; pass 0 to suppress those messages. Does not rewrite code; use dbo.FixInjectionPoints for that. Needs access to the target database and readable procedure definitions.'),
+    (4, N'dbo', N'FixInjectionPoints', N'Security',
+     N'Rewrites one stored procedure so concatenated EXEC/EXECUTE dynamic SQL becomes sys.sp_executesql with named parameters. Identifier concatenations are wrapped with QUOTENAME. Previews by default.',
+     N'@Database sysname = NULL, @ProcedureName sysname, @SchemaName sysname = N''dbo'', @Execute bit = 0',
+     N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''YourProcedure'';',
+     N'@ProcedureName is required. @Database defaults to the current database. @SchemaName defaults to dbo. @Execute = 0 previews; @Execute = 1 applies CREATE OR ALTER. Review ManualReviewNotes before applying. Does not scan a whole database.'),
+    (5, N'dbo', N'FindAudits', N'Audit',
+     N'Lists configured SQL Server Audits and available .sqlaudit files. Result set 1 covers server audits, file-target settings, status, and linked specifications. Result set 2 enumerates .sqlaudit files on disk.',
+     N'@AuditPath nvarchar(4000) = NULL, @IncludeDisabled bit = 1',
+     N'EXEC dbo.FindAudits;',
+     N'Does not read audit records; use dbo.ExamineAudits for that. VIEW SERVER SECURITY STATE is needed for audit status. VIEW SERVER STATE is needed to enumerate folders. @IncludeDisabled defaults to 1. @AuditPath adds an extra folder to scan.'),
+    (6, N'dbo', N'ExamineAudits', N'Audit',
+     N'Summarizes or lists records from a SQL Server audit file, folder, or wildcard path. Default level returns an overview plus action, principal, and object summaries. Detailed level returns chronological audit records.',
+     N'@AuditFilePath nvarchar(4000), @Level varchar(20) = ''default'', @Days int = NULL, @ActionId varchar(10) = NULL, @PrincipalName sysname = NULL, @DatabaseName sysname = NULL, @FailedOnly bit = 0, @TopN int = 500',
+     N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits\*.sqlaudit'';',
+     N'@AuditFilePath is required. A folder path is treated as that folder plus *.sqlaudit. SQL Server 2019 needs CONTROL SERVER; SQL Server 2022 and later need VIEW SERVER SECURITY AUDIT. @Days filters against UTC. @TopN defaults to 500; 0 returns every matching row.'),
+    (7, N'dbo', N'ShowBlackBox', N'Trace',
+     N'Dumps the SQL Server default trace and any active black-box or file traces from sys.traces. Default level returns metadata, an event/category summary, and recent key events. Detailed level returns a verbose event dump.',
+     N'@TraceId int = NULL, @TraceFilePath nvarchar(4000) = NULL, @Level varchar(20) = ''default'', @Hours int = 24, @EventCategory nvarchar(128) = NULL, @DatabaseName sysname = NULL, @LoginName sysname = NULL, @TopN int = 500',
+     N'EXEC dbo.ShowBlackBox;',
+     N'Requires ALTER TRACE. @Hours defaults to 24; NULL keeps every event in the opened rollover files. @TopN defaults to 500; 0 returns every matching row. Duration and CPU are reported in seconds. This is not the Performance Tuning Framework trace.'),
+    (8, N'dbo', N'FindSuspiciousActivity', N'Security',
+     N'Scans the SQL Server error log, default / black-box traces, and enabled server file audits for login bursts, privilege changes, audit or trace tampering, and other security-relevant activity in the last @Hours.',
+     N'@Hours int = 24, @FailedLoginThreshold int = 10, @LoginBurstThreshold int = 500, @Level varchar(20) = ''default'', @IncludeErrorLog bit = 1, @IncludeBlackBox bit = 1, @IncludeAudits bit = 1, @MaxLogArchives int = 3',
+     N'EXEC dbo.FindSuspiciousActivity;',
+     N'Missing or unreadable sources are noted; the procedure still succeeds. Error log needs EXECUTE on xp_readerrorlog, traces need ALTER TRACE, and audit files need CONTROL SERVER on SQL Server 2019. @Level is default or detailed. @Hours must be 1 or greater.'),
+    (9, N'dbo', N'ProtectDatabaseDDL', N'Security',
+     N'Creates, updates, disables, drops, or reports a database DDL trigger that blocks CREATE TABLE, ALTER TABLE, DROP TABLE, and table or table-column RENAME unless the login is a sysadmin.',
+     N'@Database sysname = NULL, @Action varchar(20) = ''ENABLE'', @TriggerName sysname = N''trg_ProtectDatabaseDDL_Tables'', @PreviewOnly bit = 0',
+     N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';',
+     N'@Database is required and cannot be a system database. @Action defaults to ENABLE; also accepts CREATE, DISABLE, DROP, REMOVE, and STATUS. @PreviewOnly = 1 prints the script without applying it. Does not protect TRUNCATE TABLE, index DDL, or permission changes.'),
+    (10, N'dbo', N'DefineExtendedEvent', N'Trace',
+     N'Generates T-SQL that creates an Extended Events session for sql_batch_completed, rpc_completed, login, and logout. Optional @LoginName filters the session to one login. Prints and returns the script and does not execute CREATE EVENT SESSION.',
+     N'@LoginName sysname = NULL, @SessionName sysname = NULL, @Target varchar(20) = ''event_file'', @FilePath nvarchar(4000) = NULL, @MaxFileSizeMB int = 50, @MaxRolloverFiles int = 5, @IncludeSystemSessions bit = 0',
+     N'EXEC dbo.DefineExtendedEvent;',
+     N'@LoginName NULL captures every login. A value filters on sqlserver.server_principal_name and sqlserver.session_server_principal_name. @SessionName defaults to CaptureSqlAndLogins. @Target is event_file or ring_buffer. @FilePath defaults to the instance error-log directory. Review the script before running it. Failed logins are not included.'),
+    (11, N'dbo', N'ShowLoginActivity', N'Security',
+     N'Searches traces, audits, Extended Events, error logs, live sessions, login metadata, ring buffers, and leftover log-folder files for proof of logins for one login name. Lists time, login name, and source of each match.',
+     N'@LoginName sysname, @Days int = 7, @StartDate datetime2(0) = NULL, @EndDate datetime2(0) = NULL, @Level varchar(20) = ''default'', @TopN int = 500, @MaxLogArchives int = 6, @IncludeOrphanedFiles bit = 0',
+     N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';',
+     N'@LoginName is required. Default window is the last 7 days. @StartDate / @EndDate set an explicit local-time range and override @Days. @Days = 0 keeps every retained event. @IncludeOrphanedFiles = 1 scans leftover log-folder files. The source summary reports the date window and elapsed seconds. @Level is default or detailed. Missing or unreadable sources are noted; the procedure still succeeds. Traces need ALTER TRACE, audit files need CONTROL SERVER on SQL Server 2019, and the error log needs EXECUTE on xp_readerrorlog.')
+;
+
+INSERT INTO @Usage
+(
+    ProcedureName, ExampleOrder, ExampleCall
+)
+VALUES
+    (N'dbaHelp', 1, N'EXEC dbo.dbaHelp;'),
+    (N'dbaHelp', 2, N'EXEC dbo.dbaHelp @ProcedureName = N''dbaHelp'';'),
+    (N'dbaHelp', 3, N'EXEC dbo.dbaHelp @Search = N''help'';'),
+    (N'AnalyzeQueryStore', 1, N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'', @Days = 7, @Level = ''default'';'),
+    (N'AnalyzeQueryStore', 2, N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'', @Days = 7, @Level = ''detailed'', @TopN = 25;'),
+    (N'FindInjectionPoints', 1, N'EXEC dbo.FindInjectionPoints;'),
+    (N'FindInjectionPoints', 2, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'';'),
+    (N'FindInjectionPoints', 3, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'', @SchemaName = N''dbo'', @ProcedureName = N''YourProcedure'';'),
+    (N'FindInjectionPoints', 4, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'', @MinCriticality = N''High'';'),
+    (N'FindInjectionPoints', 5, N'EXEC dbo.FindInjectionPoints @Database = N''YourDatabase'', @ShowProgress = 0;'),
+    (N'FixInjectionPoints', 1, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''YourProcedure'';'),
+    (N'FixInjectionPoints', 2, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''dbo.YourProcedure'';'),
+    (N'FixInjectionPoints', 3, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @SchemaName = N''dbo'', @ProcedureName = N''YourProcedure'', @Execute = 0;'),
+    (N'FixInjectionPoints', 4, N'EXEC dbo.FixInjectionPoints @Database = N''YourDatabase'', @ProcedureName = N''YourProcedure'', @Execute = 1;'),
+    (N'FindAudits', 1, N'EXEC dbo.FindAudits;'),
+    (N'FindAudits', 2, N'EXEC dbo.FindAudits @IncludeDisabled = 0;'),
+    (N'FindAudits', 3, N'EXEC dbo.FindAudits @AuditPath = N''C:\Audits'';'),
+    (N'ExamineAudits', 1, N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits\*.sqlaudit'';'),
+    (N'ExamineAudits', 2, N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits'', @Days = 7;'),
+    (N'ExamineAudits', 3, N'EXEC dbo.ExamineAudits @AuditFilePath = N''C:\Audits\LoginAudit.sqlaudit'', @Level = ''detailed'', @FailedOnly = 1, @TopN = 200;'),
+    (N'ShowBlackBox', 1, N'EXEC dbo.ShowBlackBox;'),
+    (N'ShowBlackBox', 2, N'EXEC dbo.ShowBlackBox @Level = ''detailed'', @Hours = 48, @TopN = 200;'),
+    (N'ShowBlackBox', 3, N'EXEC dbo.ShowBlackBox @TraceId = 1, @EventCategory = N''Security Audit'', @LoginName = N''sa'';'),
+    (N'ShowBlackBox', 4, N'EXEC dbo.ShowBlackBox @TraceFilePath = N''C:\Temp\blackbox.trc'', @Hours = NULL, @Level = ''detailed'';'),
+    (N'FindSuspiciousActivity', 1, N'EXEC dbo.FindSuspiciousActivity;'),
+    (N'FindSuspiciousActivity', 2, N'EXEC dbo.FindSuspiciousActivity @Hours = 48, @Level = ''detailed'';'),
+    (N'FindSuspiciousActivity', 3, N'EXEC dbo.FindSuspiciousActivity @Hours = 24, @FailedLoginThreshold = 10, @LoginBurstThreshold = 500;'),
+    (N'ProtectDatabaseDDL', 1, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'';'),
+    (N'ProtectDatabaseDDL', 2, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''STATUS'';'),
+    (N'ProtectDatabaseDDL', 3, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @Action = ''DISABLE'';'),
+    (N'ProtectDatabaseDDL', 4, N'EXEC dbo.ProtectDatabaseDDL @Database = N''YourDatabase'', @PreviewOnly = 1;'),
+    (N'DefineExtendedEvent', 1, N'EXEC dbo.DefineExtendedEvent;'),
+    (N'DefineExtendedEvent', 2, N'EXEC dbo.DefineExtendedEvent @LoginName = N''SomeLogin'';'),
+    (N'DefineExtendedEvent', 3, N'EXEC dbo.DefineExtendedEvent @LoginName = N''DOMAIN\SomeLogin'', @SessionName = N''WatchOneLogin'';'),
+    (N'DefineExtendedEvent', 4, N'EXEC dbo.DefineExtendedEvent @Target = ''ring_buffer'';'),
+    (N'ShowLoginActivity', 1, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';'),
+    (N'ShowLoginActivity', 2, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 7;'),
+    (N'ShowLoginActivity', 3, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @StartDate = ''20261201'', @EndDate = ''20261228'';'),
+    (N'ShowLoginActivity', 4, N'EXEC dbo.ShowLoginActivity @LoginName = N''DOMAIN\SomeLogin'', @Days = 30, @Level = ''detailed'', @TopN = 200;'),
+    (N'ShowLoginActivity', 5, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 0, @IncludeOrphanedFiles = 1;')
+;
+
+DECLARE @Matches TABLE
+(
+    SortOrder     int            NOT NULL PRIMARY KEY,
+    SchemaName    sysname        NOT NULL,
+    ProcedureName sysname        NOT NULL,
+    Category      nvarchar(40)   NOT NULL,
+    Description   nvarchar(400)  NOT NULL,
+    Parameters    nvarchar(500)  NOT NULL,
+    HowToCall     nvarchar(400)  NOT NULL,
+    Notes         nvarchar(1000) NULL,
+    Installed     nvarchar(3)    NOT NULL,
+    CreateDate    datetime       NULL,
+    ModifyDate    datetime       NULL
+)
+
+INSERT INTO @Matches
+(
+    SortOrder, SchemaName, ProcedureName, Category, Description, Parameters, HowToCall, Notes,
+    Installed, CreateDate, ModifyDate
+)
+SELECT
+    c.SortOrder,
+    c.SchemaName,
+    c.ProcedureName,
+    c.Category,
+    c.Description,
+    c.Parameters,
+    c.HowToCall,
+    c.Notes,
+    Installed  = CASE WHEN p.object_id IS NOT NULL THEN N'Yes' ELSE N'No' END,
+    CreateDate = p.create_date,
+    ModifyDate = p.modify_date
+FROM @Catalog AS c
+LEFT JOIN sys.schemas AS s
+    ON s.name = c.SchemaName
+LEFT JOIN sys.procedures AS p
+    ON p.schema_id = s.schema_id
+   AND p.name = c.ProcedureName
+WHERE (@SchemaFilter IS NULL OR c.SchemaName = @SchemaFilter)
+  AND (
+        @NameFilter IS NULL
+        OR (
+            (CHARINDEX(N'%', @NameFilter) > 0 OR CHARINDEX(N'[', @NameFilter) > 0)
+            AND c.ProcedureName LIKE @NameFilter
+           )
+        OR (
+            CHARINDEX(N'%', @NameFilter) = 0
+            AND CHARINDEX(N'[', @NameFilter) = 0
+            AND c.ProcedureName = @NameFilter
+           )
+      )
+  AND (
+        @Search IS NULL
+        OR c.ProcedureName LIKE @Search
+        OR c.Category LIKE @Search
+        OR c.Description LIKE @Search
+      )
+
+SELECT @MatchCount = COUNT(*) FROM @Matches
+
+IF @MatchCount = 0
+BEGIN
+    SELECT
+        Message = CASE
+            WHEN @ProcedureName IS NOT NULL AND @Search IS NOT NULL
+                THEN N'No 2027 procedure matched @ProcedureName and @Search. Run EXEC dbo.dbaHelp; to list the catalog.'
+            WHEN @ProcedureName IS NOT NULL
+                THEN N'No 2027 procedure matched @ProcedureName. Run EXEC dbo.dbaHelp; to list the catalog.'
+            WHEN @Search IS NOT NULL
+                THEN N'No 2027 procedure matched @Search. Run EXEC dbo.dbaHelp; to list the catalog.'
+            ELSE N'The 2027 catalog is empty.'
+        END
+    RETURN
+END
+
+IF @ProcedureName IS NOT NULL AND @MatchCount = 1
+BEGIN
+    SELECT
+        @DetailSchema = SchemaName,
+        @DetailName   = ProcedureName,
+        @HowToCall    = HowToCall
+    FROM @Matches
+
+    SET @DetailObjectId = OBJECT_ID(QUOTENAME(@DetailSchema) + N'.' + QUOTENAME(@DetailName), N'P')
+
+    SELECT
+        ProcedureName,
+        SchemaName,
+        Category,
+        Description,
+        Installed,
+        Parameters,
+        HowToCall,
+        Notes,
+        CreateDate,
+        ModifyDate
+    FROM @Matches
+
+    IF EXISTS (SELECT 1 FROM @Usage WHERE ProcedureName = @DetailName)
+        SELECT ExampleOrder, ExampleCall
+        FROM @Usage
+        WHERE ProcedureName = @DetailName
+        ORDER BY ExampleOrder
+    ELSE
+        SELECT ExampleOrder = 1, ExampleCall = @HowToCall
+
+    IF @DetailObjectId IS NULL
+        SELECT Message = N'This procedure is registered in the 2027 catalog but is not installed in the current database. Deploy the procedure, then run dbaHelp again for live sys.parameters metadata.'
+    ELSE
+        SELECT
+            ParameterOrder   = p.parameter_id,
+            ParameterName    = p.name,
+            DataType         = TYPE_NAME(p.user_type_id),
+            MaxLength        = CASE
+                                   WHEN TYPE_NAME(p.user_type_id) IN (N'nvarchar', N'nchar') AND p.max_length > 0
+                                       THEN p.max_length / 2
+                                   ELSE p.max_length
+                               END,
+            Precision        = p.precision,
+            Scale            = p.scale,
+            IsOutput         = p.is_output
+        FROM sys.parameters AS p
+        WHERE p.object_id = @DetailObjectId
+        ORDER BY p.parameter_id
+
+    RETURN
+END
+
+SELECT
+    ProcedureName,
+    Category,
+    Description,
+    Installed,
+    Parameters,
+    HowToCall
+FROM @Matches
+ORDER BY SortOrder, ProcedureName
+GO
+
+PRINT 'Procedure created successfully.'
+GO
