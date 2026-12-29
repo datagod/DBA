@@ -1,3 +1,5 @@
+use Traces
+
 /*
   ShowTraceProcessMap.sql
   Performance Tuning Framework
