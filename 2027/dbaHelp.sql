@@ -80,6 +80,13 @@ AS
 -- Reason:       Documented FindInjectionPoints progress messages and the optional @ShowProgress
 --               parameter. Finding rows and existing parameters are unchanged.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.6
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Documented that FindInjectionPoints now reports only dynamic SQL that
+--               concatenates an input parameter, and that procedures with no input
+--               parameters are skipped. Existing parameters and result columns are unchanged.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -166,10 +173,10 @@ VALUES
      N'EXEC dbo.AnalyzeQueryStore @Database = N''YourDatabase'';',
      N'@Database is required. Query Store must be enabled and READ_WRITE or READ_ONLY. @Days must be 1 or greater. @Level is default or detailed. @TopN defaults to 25 and is capped at 500. Duration, CPU, and wait times are reported in seconds.'),
     (3, N'dbo', N'FindInjectionPoints', N'Security',
-     N'Scans stored procedures in a target database for injectable dynamic SQL. Reports EXEC/EXECUTE concatenations and unparameterized sp_executesql calls, ranks each finding, and recommends parameterized sp_executesql.',
+     N'Scans stored procedures that have input parameters for dynamic SQL that concatenates an input parameter into a command string and then executes it. Reports EXEC/EXECUTE of a concatenated string or variable and sp_executesql whose command text concatenates an input parameter, ranks each finding, and recommends parameterized sp_executesql.',
      N'@Database sysname = NULL, @SchemaName sysname = NULL, @ProcedureName sysname = NULL, @MinCriticality varchar(20) = NULL, @ShowProgress bit = 1',
      N'EXEC dbo.FindInjectionPoints;',
-     N'@Database defaults to the current database. @MinCriticality is Critical, High, Medium, Low, or NULL. @ShowProgress defaults to 1 and writes scan progress to the client Messages tab, including candidate count versus total procedures; pass 0 to suppress those messages. Does not rewrite code; use dbo.FixInjectionPoints for that. Needs access to the target database and readable procedure definitions.'),
+     N'@Database defaults to the current database. Procedures with no input parameters are skipped. @MinCriticality is Critical, High, Medium, Low, or NULL. @ShowProgress defaults to 1 and writes scan progress to the client Messages tab, including candidate count versus total procedures; pass 0 to suppress those messages. Does not rewrite code; use dbo.FixInjectionPoints for that. Needs access to the target database and readable procedure definitions.'),
     (4, N'dbo', N'FixInjectionPoints', N'Security',
      N'Rewrites one stored procedure so concatenated EXEC/EXECUTE dynamic SQL becomes sys.sp_executesql with named parameters. Identifier concatenations are wrapped with QUOTENAME. Previews by default.',
      N'@Database sysname = NULL, @ProcedureName sysname, @SchemaName sysname = N''dbo'', @Execute bit = 0',
