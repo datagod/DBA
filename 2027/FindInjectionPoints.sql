@@ -79,6 +79,14 @@ AS
 --               padding parser text once instead of concatenating the full definition on every
 --               character or newline check. Detection rules are unchanged.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.2
+-- Date Revised: December 28, 2026
+-- Author:       William McEvoy
+-- Reason:       Skip procedures that cannot contain the dynamic SQL forms v1.1 reports, and
+--               replace per-character comment stripping and string blanking with a span scanner
+--               that copies or blanks whole quoted, bracketed, and comment regions. Findings,
+--               line numbers, and snippets stay the same.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -151,7 +159,27 @@ DECLARE
     @AssignPos        int,
     @EqPos            int,
     @AliasLocal       sysname,
-    @LocalHit         bit
+    @LocalHit         bit,
+    @DefUpper         nvarchar(max),
+    @MaybeDynamic     bit,
+    @NextQuote        int,
+    @NextBrack        int,
+    @NextDQuote       int,
+    @NextDash         int,
+    @NextSlash        int,
+    @NextExec         int,
+    @NextExecute      int,
+    @NoQuote          bit,
+    @NoBrack          bit,
+    @NoDQuote         bit,
+    @NoDash           bit,
+    @NoSlash          bit,
+    @NoExec           bit,
+    @NoExecute        bit,
+    @Chunk            int,
+    @SpanLen          int,
+    @ClosePos         int,
+    @NlPos            int
 
 SET @MajorVersion = CONVERT(tinyint, LEFT(CAST(SERVERPROPERTY('ProductVersion') AS varchar(30)), NULLIF(CHARINDEX('.', CAST(SERVERPROPERTY('ProductVersion') AS varchar(30))), 0) - 1))
 IF @MajorVersion < 15
@@ -288,141 +316,329 @@ BEGIN
 
     SET @Definition = REPLACE(REPLACE(REPLACE(@Definition, CHAR(13) + CHAR(10), CHAR(10)), CHAR(13), CHAR(10)), CHAR(9), N' ')
     SET @DefLen = CONVERT(int, DATALENGTH(@Definition) / 2)
+    SET @DefUpper = UPPER(@Definition) + N' '
+
+    -- Conservative prefilter: never skip a procedure v1.1 could report.
+    -- Ordinary EXEC/EXECUTE of a procedure name is ignored. EXEC/EXECUTE followed
+    -- by '(' or '@', including after comments or newlines, is kept. Any
+    -- SP_EXECUTESQL occurrence is kept, including bracketed or schema-qualified names.
+    SET @MaybeDynamic = 0
+    IF CHARINDEX(N'SP_EXECUTESQL', @DefUpper) > 0
+        SET @MaybeDynamic = 1
+    ELSE IF CHARINDEX(N'EXEC', @DefUpper) > 0
+    BEGIN
+        SET @SearchFrom = 1
+        SET @NextExec = 0
+        SET @NextExecute = 0
+        SET @NoExec = 0
+        SET @NoExecute = 0
+        WHILE @MaybeDynamic = 0 AND @SearchFrom <= @DefLen
+        BEGIN
+            IF @NoExec = 0 AND (@NextExec = 0 OR @NextExec < @SearchFrom)
+            BEGIN
+                SET @NextExec = CHARINDEX(N'EXEC', @DefUpper, @SearchFrom)
+                IF @NextExec = 0 SET @NoExec = 1
+            END
+            IF @NoExecute = 0 AND (@NextExecute = 0 OR @NextExecute < @SearchFrom)
+            BEGIN
+                SET @NextExecute = CHARINDEX(N'EXECUTE', @DefUpper, @SearchFrom)
+                IF @NextExecute = 0 SET @NoExecute = 1
+            END
+            SET @ExecPos = CASE WHEN @NoExec = 1 THEN 0 ELSE @NextExec END
+            SET @ExecutePos = CASE WHEN @NoExecute = 1 THEN 0 ELSE @NextExecute END
+            IF @ExecPos = 0 AND @ExecutePos = 0 BREAK
+            IF @ExecutePos > 0 AND (@ExecPos = 0 OR @ExecutePos <= @ExecPos)
+            BEGIN
+                SET @ExecPos = @ExecutePos
+                SET @KeywordLen = 7
+            END
+            ELSE
+                SET @KeywordLen = 4
+            SET @PrevChar = CASE WHEN @ExecPos > 1 THEN SUBSTRING(@DefUpper, @ExecPos - 1, 1) ELSE N' ' END
+            SET @AfterChar = SUBSTRING(@DefUpper, @ExecPos + @KeywordLen, 1)
+            IF @PrevChar LIKE N'[A-Z0-9_@#]' OR @AfterChar LIKE N'[A-Z0-9_]'
+            BEGIN
+                SET @SearchFrom = @ExecPos + 1
+                CONTINUE
+            END
+            SET @CursorPos = @ExecPos + @KeywordLen
+            WHILE @CursorPos <= @DefLen
+            BEGIN
+                SET @ch = SUBSTRING(@DefUpper, @CursorPos, 1)
+                SET @nxt = CASE WHEN @CursorPos < @DefLen THEN SUBSTRING(@DefUpper, @CursorPos + 1, 1) ELSE N'' END
+                IF @ch IN (N' ', CHAR(10)) SET @CursorPos += 1
+                ELSE IF @ch = N'-' AND @nxt = N'-'
+                BEGIN
+                    SET @NlPos = CHARINDEX(CHAR(10), @Definition, @CursorPos + 2)
+                    IF @NlPos = 0 SET @CursorPos = @DefLen + 1 ELSE SET @CursorPos = @NlPos + 1
+                END
+                ELSE IF @ch = N'/' AND @nxt = N'*'
+                BEGIN
+                    SET @ClosePos = CHARINDEX(N'*/', @Definition, @CursorPos + 2)
+                    IF @ClosePos = 0 SET @CursorPos = @DefLen + 1 ELSE SET @CursorPos = @ClosePos + 2
+                END
+                ELSE BREAK
+            END
+            IF @CursorPos <= @DefLen AND SUBSTRING(@DefUpper, @CursorPos, 1) IN (N'(', N'@')
+                SET @MaybeDynamic = 1
+            ELSE
+                SET @SearchFrom = @ExecPos + @KeywordLen
+        END
+    END
+    IF @MaybeDynamic = 0
+    BEGIN
+        FETCH NEXT FROM ProcCursor INTO @ObjectId, @Schema, @Proc, @Definition
+        CONTINUE
+    END
+
+    -- Span scanner: jump to the next quote, bracket, quoted identifier, or comment
+    -- marker and copy or blank whole regions. Marker searches are cached so a
+    -- missing token is not rescanned from every later position.
     SET @Clean = N''
     SET @CleanBuf = N''
     SET @i = 1
-    SET @inString = 0
-    SET @inBracket = 0
-    SET @inQuoteIdent = 0
-    SET @inLineComment = 0
-    SET @inBlockComment = 0
-
-    -- Buffer comment-strip output so nvarchar(max) is not rebuilt on every character.
+    SET @NextQuote = 0
+    SET @NextBrack = 0
+    SET @NextDQuote = 0
+    SET @NextDash = 0
+    SET @NextSlash = 0
+    SET @NoQuote = 0
+    SET @NoBrack = 0
+    SET @NoDQuote = 0
+    SET @NoDash = 0
+    SET @NoSlash = 0
     WHILE @i <= @DefLen
     BEGIN
+        IF @NoQuote = 0 AND (@NextQuote = 0 OR @NextQuote < @i)
+        BEGIN
+            SET @NextQuote = CHARINDEX(N'''', @Definition, @i)
+            IF @NextQuote = 0 SET @NoQuote = 1
+        END
+        IF @NoBrack = 0 AND (@NextBrack = 0 OR @NextBrack < @i)
+        BEGIN
+            SET @NextBrack = CHARINDEX(N'[', @Definition, @i)
+            IF @NextBrack = 0 SET @NoBrack = 1
+        END
+        IF @NoDQuote = 0 AND (@NextDQuote = 0 OR @NextDQuote < @i)
+        BEGIN
+            SET @NextDQuote = CHARINDEX(N'"', @Definition, @i)
+            IF @NextDQuote = 0 SET @NoDQuote = 1
+        END
+        IF @NoDash = 0 AND (@NextDash = 0 OR @NextDash < @i)
+        BEGIN
+            SET @NextDash = CHARINDEX(N'--', @Definition, @i)
+            IF @NextDash = 0 SET @NoDash = 1
+        END
+        IF @NoSlash = 0 AND (@NextSlash = 0 OR @NextSlash < @i)
+        BEGIN
+            SET @NextSlash = CHARINDEX(N'/*', @Definition, @i)
+            IF @NextSlash = 0 SET @NoSlash = 1
+        END
+        SET @CursorPos = @DefLen + 1
+        IF @NoQuote = 0 AND @NextQuote > 0 AND @NextQuote < @CursorPos SET @CursorPos = @NextQuote
+        IF @NoBrack = 0 AND @NextBrack > 0 AND @NextBrack < @CursorPos SET @CursorPos = @NextBrack
+        IF @NoDQuote = 0 AND @NextDQuote > 0 AND @NextDQuote < @CursorPos SET @CursorPos = @NextDQuote
+        IF @NoDash = 0 AND @NextDash > 0 AND @NextDash < @CursorPos SET @CursorPos = @NextDash
+        IF @NoSlash = 0 AND @NextSlash > 0 AND @NextSlash < @CursorPos SET @CursorPos = @NextSlash
+        IF @CursorPos > @i
+        BEGIN
+            SET @CleanBuf += SUBSTRING(@Definition, @i, @CursorPos - @i)
+            SET @i = @CursorPos
+            IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
+        END
+        IF @i > @DefLen BREAK
         SET @ch = SUBSTRING(@Definition, @i, 1)
         SET @nxt = CASE WHEN @i < @DefLen THEN SUBSTRING(@Definition, @i + 1, 1) ELSE N'' END
-
-        IF @inLineComment = 1
+        IF @ch = N'-' AND @nxt = N'-'
         BEGIN
-            IF @ch = CHAR(10) BEGIN SET @CleanBuf += @ch SET @inLineComment = 0 END
-            ELSE SET @CleanBuf += N' '
-            SET @i += 1
-        END
-        ELSE IF @inBlockComment = 1
-        BEGIN
-            IF @ch = N'*' AND @nxt = N'/'
+            SET @CleanBuf += N'  '
+            SET @i += 2
+            SET @NlPos = CHARINDEX(CHAR(10), @Definition, @i)
+            IF @NlPos = 0 SET @NlPos = @DefLen + 1
+            SET @SpanLen = @NlPos - @i
+            WHILE @SpanLen > 0
             BEGIN
-                SET @CleanBuf += N'  ' SET @inBlockComment = 0 SET @i += 2
+                SET @Chunk = CASE WHEN @SpanLen > 4000 THEN 4000 ELSE @SpanLen END
+                SET @CleanBuf += REPLICATE(N' ', @Chunk)
+                SET @SpanLen -= @Chunk
+                IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
             END
-            ELSE
+            SET @i = @NlPos
+            IF @i <= @DefLen AND SUBSTRING(@Definition, @i, 1) = CHAR(10)
             BEGIN
-                IF @ch = CHAR(10) SET @CleanBuf += @ch ELSE SET @CleanBuf += N' '
+                SET @CleanBuf += CHAR(10)
                 SET @i += 1
             END
-        END
-        ELSE IF @inString = 1
-        BEGIN
-            SET @CleanBuf += @ch
-            IF @ch = N''''
-            BEGIN
-                IF @nxt = N'''' BEGIN SET @CleanBuf += @nxt SET @i += 2 END
-                ELSE BEGIN SET @inString = 0 SET @i += 1 END
-            END
-            ELSE SET @i += 1
-        END
-        ELSE IF @inBracket = 1
-        BEGIN
-            SET @CleanBuf += @ch
-            IF @ch = N']' SET @inBracket = 0
-            SET @i += 1
-        END
-        ELSE IF @inQuoteIdent = 1
-        BEGIN
-            SET @CleanBuf += @ch
-            IF @ch = N'"' SET @inQuoteIdent = 0
-            SET @i += 1
-        END
-        ELSE IF @ch = N'-' AND @nxt = N'-'
-        BEGIN
-            SET @CleanBuf += N'  ' SET @inLineComment = 1 SET @i += 2
         END
         ELSE IF @ch = N'/' AND @nxt = N'*'
         BEGIN
-            SET @CleanBuf += N'  ' SET @inBlockComment = 1 SET @i += 2
+            SET @CleanBuf += N'  '
+            SET @i += 2
+            SET @ClosePos = CHARINDEX(N'*/', @Definition, @i)
+            IF @ClosePos = 0 SET @ClosePos = @DefLen + 1
+            WHILE @i < @ClosePos
+            BEGIN
+                SET @NlPos = CHARINDEX(CHAR(10), @Definition, @i)
+                IF @NlPos = 0 OR @NlPos >= @ClosePos
+                BEGIN
+                    SET @SpanLen = @ClosePos - @i
+                    WHILE @SpanLen > 0
+                    BEGIN
+                        SET @Chunk = CASE WHEN @SpanLen > 4000 THEN 4000 ELSE @SpanLen END
+                        SET @CleanBuf += REPLICATE(N' ', @Chunk)
+                        SET @SpanLen -= @Chunk
+                        IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
+                    END
+                    SET @i = @ClosePos
+                END
+                ELSE
+                BEGIN
+                    SET @SpanLen = @NlPos - @i
+                    WHILE @SpanLen > 0
+                    BEGIN
+                        SET @Chunk = CASE WHEN @SpanLen > 4000 THEN 4000 ELSE @SpanLen END
+                        SET @CleanBuf += REPLICATE(N' ', @Chunk)
+                        SET @SpanLen -= @Chunk
+                        IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
+                    END
+                    SET @CleanBuf += CHAR(10)
+                    SET @i = @NlPos + 1
+                    IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
+                END
+            END
+            IF @ClosePos <= @DefLen
+            BEGIN
+                SET @CleanBuf += N'  '
+                SET @i = @ClosePos + 2
+            END
         END
         ELSE IF @ch = N''''
         BEGIN
-            SET @CleanBuf += @ch SET @inString = 1 SET @i += 1
+            SET @CleanBuf += N''''
+            SET @i += 1
+            SET @inString = 1
+            WHILE @inString = 1 AND @i <= @DefLen
+            BEGIN
+                SET @ClosePos = CHARINDEX(N'''', @Definition, @i)
+                IF @ClosePos = 0
+                BEGIN
+                    SET @CleanBuf += SUBSTRING(@Definition, @i, @DefLen - @i + 1)
+                    SET @i = @DefLen + 1
+                    SET @inString = 0
+                END
+                ELSE
+                BEGIN
+                    SET @CleanBuf += SUBSTRING(@Definition, @i, @ClosePos - @i + 1)
+                    SET @i = @ClosePos + 1
+                    IF @i <= @DefLen AND SUBSTRING(@Definition, @i, 1) = N''''
+                    BEGIN
+                        SET @CleanBuf += N''''
+                        SET @i += 1
+                    END
+                    ELSE SET @inString = 0
+                END
+                IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
+            END
         END
         ELSE IF @ch = N'['
         BEGIN
-            SET @CleanBuf += @ch SET @inBracket = 1 SET @i += 1
-        END
-        ELSE IF @ch = N'"'
-        BEGIN
-            SET @CleanBuf += @ch SET @inQuoteIdent = 1 SET @i += 1
-        END
-        ELSE
-        BEGIN
-            SET @CleanBuf += @ch SET @i += 1
-        END
-
-        IF DATALENGTH(@CleanBuf) >= 8000
-        BEGIN
-            SET @Clean += @CleanBuf
-            SET @CleanBuf = N''
-        END
-    END
-
-    IF DATALENGTH(@CleanBuf) > 0
-        SET @Clean += @CleanBuf
-
-    -- Blank string contents with the same quote rules as the original STUFF pass,
-    -- again buffering output instead of rewriting the whole definition per character.
-    SET @CodeOnly = N''
-    SET @CodeBuf = N''
-    SET @i = 1
-    SET @inString = 0
-    WHILE @i <= @DefLen
-    BEGIN
-        SET @ch = SUBSTRING(@Clean, @i, 1)
-        SET @nxt = CASE WHEN @i < @DefLen THEN SUBSTRING(@Clean, @i + 1, 1) ELSE N'' END
-        IF @inString = 1
-        BEGIN
-            IF @ch = N'''' AND @nxt = N''''
+            SET @ClosePos = CHARINDEX(N']', @Definition, @i + 1)
+            IF @ClosePos = 0
             BEGIN
-                SET @CodeBuf += N'  '
-                SET @i += 2
-            END
-            ELSE IF @ch = N''''
-            BEGIN
-                SET @CodeBuf += @ch
-                SET @inString = 0
-                SET @i += 1
+                SET @CleanBuf += SUBSTRING(@Definition, @i, @DefLen - @i + 1)
+                SET @i = @DefLen + 1
             END
             ELSE
             BEGIN
-                SET @CodeBuf += N' '
-                SET @i += 1
+                SET @CleanBuf += SUBSTRING(@Definition, @i, @ClosePos - @i + 1)
+                SET @i = @ClosePos + 1
+            END
+        END
+        ELSE IF @ch = N'"'
+        BEGIN
+            SET @ClosePos = CHARINDEX(N'"', @Definition, @i + 1)
+            IF @ClosePos = 0
+            BEGIN
+                SET @CleanBuf += SUBSTRING(@Definition, @i, @DefLen - @i + 1)
+                SET @i = @DefLen + 1
+            END
+            ELSE
+            BEGIN
+                SET @CleanBuf += SUBSTRING(@Definition, @i, @ClosePos - @i + 1)
+                SET @i = @ClosePos + 1
             END
         END
         ELSE
         BEGIN
-            SET @CodeBuf += @ch
-            IF @ch = N'''' SET @inString = 1
+            SET @CleanBuf += @ch
             SET @i += 1
         END
-
-        IF DATALENGTH(@CodeBuf) >= 8000
-        BEGIN
-            SET @CodeOnly += @CodeBuf
-            SET @CodeBuf = N''
-        END
+        IF DATALENGTH(@CleanBuf) >= 8000 BEGIN SET @Clean += @CleanBuf SET @CleanBuf = N'' END
     END
+    IF DATALENGTH(@CleanBuf) > 0 SET @Clean += @CleanBuf
 
-    IF DATALENGTH(@CodeBuf) > 0
-        SET @CodeOnly += @CodeBuf
+    -- Blank string contents with the same quote rules as v1.1, jumping from quote to quote.
+    SET @CodeOnly = N''
+    SET @CodeBuf = N''
+    SET @i = 1
+    WHILE @i <= @DefLen
+    BEGIN
+        SET @ClosePos = CHARINDEX(N'''', @Clean, @i)
+        IF @ClosePos = 0
+        BEGIN
+            SET @CodeBuf += SUBSTRING(@Clean, @i, @DefLen - @i + 1)
+            SET @i = @DefLen + 1
+        END
+        ELSE
+        BEGIN
+            IF @ClosePos > @i SET @CodeBuf += SUBSTRING(@Clean, @i, @ClosePos - @i)
+            SET @CodeBuf += N''''
+            SET @i = @ClosePos + 1
+            SET @inString = 1
+            WHILE @inString = 1 AND @i <= @DefLen
+            BEGIN
+                SET @ClosePos = CHARINDEX(N'''', @Clean, @i)
+                IF @ClosePos = 0
+                BEGIN
+                    SET @SpanLen = @DefLen - @i + 1
+                    WHILE @SpanLen > 0
+                    BEGIN
+                        SET @Chunk = CASE WHEN @SpanLen > 4000 THEN 4000 ELSE @SpanLen END
+                        SET @CodeBuf += REPLICATE(N' ', @Chunk)
+                        SET @SpanLen -= @Chunk
+                        IF DATALENGTH(@CodeBuf) >= 8000 BEGIN SET @CodeOnly += @CodeBuf SET @CodeBuf = N'' END
+                    END
+                    SET @i = @DefLen + 1
+                    SET @inString = 0
+                END
+                ELSE
+                BEGIN
+                    SET @SpanLen = @ClosePos - @i
+                    WHILE @SpanLen > 0
+                    BEGIN
+                        SET @Chunk = CASE WHEN @SpanLen > 4000 THEN 4000 ELSE @SpanLen END
+                        SET @CodeBuf += REPLICATE(N' ', @Chunk)
+                        SET @SpanLen -= @Chunk
+                        IF DATALENGTH(@CodeBuf) >= 8000 BEGIN SET @CodeOnly += @CodeBuf SET @CodeBuf = N'' END
+                    END
+                    IF @ClosePos < @DefLen AND SUBSTRING(@Clean, @ClosePos + 1, 1) = N''''
+                    BEGIN
+                        SET @CodeBuf += N'  '
+                        SET @i = @ClosePos + 2
+                    END
+                    ELSE
+                    BEGIN
+                        SET @CodeBuf += N''''
+                        SET @i = @ClosePos + 1
+                        SET @inString = 0
+                    END
+                END
+                IF DATALENGTH(@CodeBuf) >= 8000 BEGIN SET @CodeOnly += @CodeBuf SET @CodeBuf = N'' END
+            END
+        END
+        IF DATALENGTH(@CodeBuf) >= 8000 BEGIN SET @CodeOnly += @CodeBuf SET @CodeBuf = N'' END
+    END
+    IF DATALENGTH(@CodeBuf) > 0 SET @CodeOnly += @CodeBuf
 
     SET @CleanUpper = UPPER(@Clean)
     SET @CodeUpper = UPPER(@CodeOnly)
