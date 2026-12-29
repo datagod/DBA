@@ -20,9 +20,13 @@
   counts as concatenation. Comments are stripped before matching so commented-out
   code is ignored. Procedures with no input parameters are not loaded. The
   initial load keeps only candidate procedures that have input parameters and
-  could contain a reportable EXEC/EXECUTE or sp_executesql form. Progress
-  messages are sent with RAISERROR ... WITH NOWAIT so they appear immediately
-  in the client Messages tab. Pass @ShowProgress = 0 to suppress them.
+  could contain a reportable EXEC/EXECUTE or sp_executesql form. A candidate is
+  skipped before parsing when the definition has no '+', CONCAT, QUOTENAME,
+  REPLACE, CAST, or CONVERT. Comment stripping is skipped when the definition
+  has no comments, string blanking is skipped when there are no quotes, and the
+  alias scan is skipped when there is no '='. Progress messages are sent with
+  RAISERROR ... WITH NOWAIT so they appear immediately in the client Messages
+  tab. Pass @ShowProgress = 0 to suppress them.
 
   Criticality
     Critical  EXEC/EXECUTE of concatenated SQL, and a string input parameter
@@ -110,6 +114,8 @@ AS
 --               definitions are loaded. Drop findings that do not match an input parameter,
 --               including static dynamic SQL and concatenations of unrelated local variables.
 --               Existing parameters, result columns, and @ShowProgress behavior stay the same.
+--               Later checks skip parsing, comment stripping, string blanking, and alias
+--               scanning when those steps cannot produce a finding. Findings stay the same.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
@@ -422,6 +428,13 @@ BEGIN
         GOTO NextProc
     IF NOT EXISTS (SELECT 1 FROM #Params WHERE ObjectId = @ObjectId)
         GOTO NextProc
+    IF CHARINDEX(N'+', @Definition) = 0
+       AND CHARINDEX(N'CONCAT', UPPER(@Definition)) = 0
+       AND CHARINDEX(N'QUOTENAME', UPPER(@Definition)) = 0
+       AND CHARINDEX(N'REPLACE', UPPER(@Definition)) = 0
+       AND CHARINDEX(N'CAST', UPPER(@Definition)) = 0
+       AND CHARINDEX(N'CONVERT', UPPER(@Definition)) = 0
+        GOTO NextProc
 
     SET @Definition = REPLACE(REPLACE(REPLACE(@Definition, CHAR(13) + CHAR(10), CHAR(10)), CHAR(13), CHAR(10)), CHAR(9), N' ')
     SET @DefLen = CONVERT(int, DATALENGTH(@Definition) / 2)
@@ -504,6 +517,11 @@ BEGIN
     -- Span scanner: jump to the next quote, bracket, quoted identifier, or comment
     -- marker and copy or blank whole regions. Marker searches are cached so a
     -- missing token is not rescanned from every later position.
+    IF CHARINDEX(N'--', @Definition) = 0 AND CHARINDEX(N'/*', @Definition) = 0
+    BEGIN
+        SET @Clean = @Definition
+        GOTO AfterClean
+    END
     SET @Clean = N''
     SET @CleanBuf = N''
     SET @i = 1
@@ -687,7 +705,13 @@ BEGIN
     END
     IF DATALENGTH(@CleanBuf) > 0 SET @Clean += @CleanBuf
 
+AfterClean:
     -- Blank string contents with the same quote rules as v1.1, jumping from quote to quote.
+    IF CHARINDEX(N'''', @Clean) = 0
+    BEGIN
+        SET @CodeOnly = @Clean
+        GOTO AfterCode
+    END
     SET @CodeOnly = N''
     SET @CodeBuf = N''
     SET @i = 1
@@ -750,6 +774,7 @@ BEGIN
     END
     IF DATALENGTH(@CodeBuf) > 0 SET @CodeOnly += @CodeBuf
 
+AfterCode:
     SET @CleanUpper = UPPER(@Clean)
     SET @CodeUpper = UPPER(@CodeOnly)
     SET @CleanUpperPad = @CleanUpper + N' '
@@ -760,7 +785,7 @@ BEGIN
     SELECT ParamName, TypeName, IsStringType FROM #Params WHERE ObjectId = @ObjectId
     OPEN ParamCursor
     FETCH NEXT FROM ParamCursor INTO @ParamName, @ParamType, @IsStringParam
-    WHILE @@FETCH_STATUS = 0
+    WHILE @@FETCH_STATUS = 0 AND CHARINDEX(N'=', @CleanUpper) > 0
     BEGIN
         SET @SearchFrom = 1
         WHILE @SearchFrom <= LEN(@CleanUpper)
@@ -1375,13 +1400,6 @@ BEGIN
             SET @CritRank = 1
             SET @FindingReason = N'Dynamic SQL concatenates an input parameter, and the matched parameter is guarded with QUOTENAME.'
         END
-        ELSE IF @Matched <> N'' AND (@ExecKind IN ('EXEC_PAREN', 'EXEC_VAR') OR (@HasSpExecuteSql = 1 AND @HasParamList = 0))
-        BEGIN
-            SET @Criticality = 'Low'
-            SET @CritRank = 1
-            SET @FindingReason = N'Dynamic SQL is executed without a detected input-parameter concatenation. Prefer sys.sp_executesql even when the current text looks static.'
-        END
-
         IF @Matched <> N'' AND @Criticality IS NOT NULL AND @CritRank >= @MinRank
         BEGIN
             SET @LineNumber = 1 + LEN(SUBSTRING(@Definition, 1, @ExecPos - 1)) - LEN(REPLACE(SUBSTRING(@Definition, 1, @ExecPos - 1), CHAR(10), N''))
