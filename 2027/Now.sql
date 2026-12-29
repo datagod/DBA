@@ -81,7 +81,9 @@ AS
 --               Default output is result sets; @Print = 1 adds the original-style banners.
 --               The three-second WAITFOR is optional and off by default. Avoids TRY_CONVERT,
 --               TRY_CAST, and TRY_PARSE so the procedure creates and runs at compatibility
---               level 100. Procedures/Now.sql remains the SQL Server 2012 variant.
+--               level 100. ElapsedSeconds and OpenTranSeconds cap at 24 days (2073600 seconds)
+--               so DATEDIFF(millisecond) cannot overflow. Procedures/Now.sql remains the SQL
+--               Server 2012 variant.
 ---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
@@ -491,8 +493,9 @@ SELECT
     CAST(
         CASE
             WHEN r.total_elapsed_time IS NOT NULL THEN r.total_elapsed_time / 1000.0
-            WHEN s.last_request_start_time IS NOT NULL THEN DATEDIFF(millisecond, s.last_request_start_time, @SnapshotTime) / 1000.0
-            ELSE NULL
+            WHEN s.last_request_start_time IS NULL THEN NULL
+            WHEN s.last_request_start_time <= DATEADD(day, -24, @SnapshotTime) THEN 2073600
+            ELSE DATEDIFF(millisecond, CASE WHEN s.last_request_start_time <= DATEADD(day, -24, @SnapshotTime) THEN @SnapshotTime ELSE s.last_request_start_time END, @SnapshotTime) / 1000.0
         END AS decimal(12, 3)),
     CAST(COALESCE(r.cpu_time, s.cpu_time, 0) / 1000.0 AS decimal(12, 3)),
     COALESCE(r.reads, c.phys_reads, 0),
@@ -502,7 +505,11 @@ SELECT
     COALESCE(g.dop, r.dop),
     CAST(ISNULL(sp.tempdb_pages, 0) * 8.0 / 1024.0 AS decimal(12, 2)),
     COALESCE(r.open_transaction_count, s.open_transaction_count, t.open_tran_count, 0),
-    CAST(CASE WHEN t.transaction_begin_time IS NOT NULL THEN DATEDIFF(millisecond, t.transaction_begin_time, @SnapshotTime) / 1000.0 ELSE NULL END AS decimal(12, 3)),
+    CAST(CASE
+            WHEN t.transaction_begin_time IS NULL THEN NULL
+            WHEN t.transaction_begin_time <= DATEADD(day, -24, @SnapshotTime) THEN 2073600
+            ELSE DATEDIFF(millisecond, CASE WHEN t.transaction_begin_time <= DATEADD(day, -24, @SnapshotTime) THEN @SnapshotTime ELSE t.transaction_begin_time END, @SnapshotTime) / 1000.0
+        END AS decimal(12, 3)),
     CAST(NULLIF(r.percent_complete, 0) AS decimal(6, 2)),
     CASE COALESCE(r.transaction_isolation_level, s.transaction_isolation_level)
         WHEN 1 THEN 'ReadUncommitted'
