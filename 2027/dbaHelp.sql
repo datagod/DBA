@@ -92,6 +92,13 @@ AS
 --               concatenates an input parameter, and that procedures with no input
 --               parameters are skipped. Existing parameters and result columns are unchanged.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.8
+-- Date Revised: December 29, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.AnalyzeStatistics2012, the SQL Server 2012+ statistics diagnostic
+--               that uses the plan cache and DBCC SHOW_STATISTICS instead of Query Store and
+--               sys.dm_db_stats_histogram.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -226,7 +233,12 @@ VALUES
      N'Read-only statistics diagnostic. Reports stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries. Uses Query Store when available and otherwise the plan cache. Does not update statistics.',
      N'@Database sysname, @SchemaName sysname = NULL, @TableName sysname = NULL, @ProcedureName sysname = NULL, @QueryId bigint = NULL, @QuerySource varchar(20) = ''auto'', @Days int = 7, @Level varchar(20) = ''default'', @TopN int = 50, @CheckAscendingKey bit = 1',
      N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'';',
-     N'@Database is required. Optional @SchemaName / @TableName, @ProcedureName, or @QueryId narrow the scan. @QuerySource is auto, querystore, plancache, or none; auto prefers Query Store and falls back to the plan cache. The plan cache only covers plans currently cached. @Days defaults to 7. @Level is default or detailed. @TopN defaults to 50 and is capped at 500. @CheckAscendingKey defaults to 1 and confirms ascending keys with IDENT_CURRENT or a single-row index seek. Duration values are reported in seconds.')
+     N'@Database is required. Optional @SchemaName / @TableName, @ProcedureName, or @QueryId narrow the scan. @QuerySource is auto, querystore, plancache, or none; auto prefers Query Store and falls back to the plan cache. The plan cache only covers plans currently cached. @Days defaults to 7. @Level is default or detailed. @TopN defaults to 50 and is capped at 500. @CheckAscendingKey defaults to 1 and confirms ascending keys with IDENT_CURRENT or a single-row index seek. Duration values are reported in seconds.'),
+    (13, N'dbo', N'AnalyzeStatistics2012', N'Performance',
+     N'Read-only statistics diagnostic for SQL Server 2012 and later. Reports stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries from the plan cache. Does not update statistics.',
+     N'@Database sysname, @SchemaName sysname = NULL, @TableName sysname = NULL, @ProcedureName sysname = NULL, @QuerySource varchar(20) = ''auto'', @Days int = 7, @Level varchar(20) = ''default'', @TopN int = 50, @CheckAscendingKey bit = 1',
+     N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'';',
+     N'@Database is required. Optional @SchemaName / @TableName or @ProcedureName narrow the scan. @QuerySource is auto, plancache, or none; auto and plancache both use the plan cache, which only covers plans currently cached. Query Store and @QueryId are not used. @Days defaults to 7. @Level is default or detailed. @TopN defaults to 50 and is capped at 500. @CheckAscendingKey defaults to 1. Histograms are read with DBCC SHOW_STATISTICS. sys.dm_db_stats_properties needs SQL Server 2012 SP1. Duration values are reported in seconds. Requires SQL Server 2012 (11.x) or later.')
 ;
 
 INSERT INTO @Usage
@@ -278,7 +290,12 @@ VALUES
     (N'AnalyzeStatistics', 2, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @SchemaName = N''dbo'', @TableName = N''Orders'', @Level = ''detailed'';'),
     (N'AnalyzeStatistics', 3, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @ProcedureName = N''dbo.SlowReport'', @Days = 7;'),
     (N'AnalyzeStatistics', 4, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @QuerySource = ''plancache'';'),
-    (N'AnalyzeStatistics', 5, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @QueryId = 42, @Level = ''detailed'';')
+    (N'AnalyzeStatistics', 5, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @QueryId = 42, @Level = ''detailed'';'),
+    (N'AnalyzeStatistics2012', 1, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'';'),
+    (N'AnalyzeStatistics2012', 2, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @SchemaName = N''dbo'', @TableName = N''Orders'', @Level = ''detailed'';'),
+    (N'AnalyzeStatistics2012', 3, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @ProcedureName = N''dbo.SlowReport'', @Days = 7;'),
+    (N'AnalyzeStatistics2012', 4, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @QuerySource = ''plancache'';'),
+    (N'AnalyzeStatistics2012', 5, N'EXEC dbo.AnalyzeStatistics2012 @Database = N''YourDatabase'', @QuerySource = ''none'';')
 ;
 
 DECLARE @Matches TABLE
