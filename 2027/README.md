@@ -16,6 +16,7 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.DefineExtendedEvent` | `DefineExtendedEvent.sql` | Generates T-SQL for an Extended Events session that captures SQL statements, logins, and logouts. Optional login filter. Does not execute the generated session DDL. |
 | `dbo.ShowLoginActivity` | `ShowLoginActivity.sql` | Searches traces, audits, Extended Events, error logs, live sessions, and login metadata for proof of logins for one login name. Default window is 7 days; `@StartDate` / `@EndDate` set an explicit range. |
 | `dbo.AnalyzeStatistics` | `AnalyzeStatistics.sql` | Read-only statistics diagnostic for stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries. Uses Query Store when available and otherwise the plan cache. Recommends `UPDATE STATISTICS` without executing it. |
+| `dbo.AnalyzeStatistics2012` | `AnalyzeStatistics2012.sql` | Same read-only statistics diagnostic for SQL Server 2012 and later. Uses the plan cache and `DBCC SHOW_STATISTICS`. This is the 2012+ procedure; `dbo.AnalyzeStatistics` remains the 2019+ version. |
 
 ## ShowLoginActivity
 
@@ -40,3 +41,17 @@ EXEC dbo.AnalyzeStatistics @Database = N'YourDatabase', @QueryId = 42, @Level = 
 ```
 
 Default result sets are settings, a finding summary, ranked findings with a ready-to-run `UPDATE STATISTICS` statement, and query performance from Query Store or the plan cache. `@QuerySource` defaults to `auto`: Query Store when it is readable, otherwise the plan cache. The plan cache only covers plans currently cached. Detailed adds the statistics inventory, ascending-key checks, and histogram skew. An ascending-key finding is reported only when the current max is confirmed beyond the last histogram step. Durations are reported in seconds. The procedure does not update statistics.
+
+## AnalyzeStatistics2012
+
+This procedure supports SQL Server 2012 and later. Use it on 2012, 2014, 2016, and 2017, or whenever Query Store and `sys.dm_db_stats_histogram` are unavailable. `dbo.AnalyzeStatistics` is unchanged and still requires SQL Server 2019.
+
+```sql
+EXEC dbo.AnalyzeStatistics2012 @Database = N'YourDatabase';
+EXEC dbo.AnalyzeStatistics2012 @Database = N'YourDatabase', @SchemaName = N'dbo', @TableName = N'Orders', @Level = 'detailed';
+EXEC dbo.AnalyzeStatistics2012 @Database = N'YourDatabase', @ProcedureName = N'dbo.SlowReport', @Days = 7;
+EXEC dbo.AnalyzeStatistics2012 @Database = N'YourDatabase', @QuerySource = 'plancache';
+EXEC dbo.AnalyzeStatistics2012 @Database = N'YourDatabase', @QuerySource = 'none';
+```
+
+Default result sets match `dbo.AnalyzeStatistics`: settings, a finding summary, ranked findings with a ready-to-run `UPDATE STATISTICS` statement, and query performance. Query analysis uses the plan cache only. `@QuerySource = 'none'` skips query analysis. `@QueryId` is not supported. Histograms come from `DBCC SHOW_STATISTICS` for a bounded candidate set. `sys.dm_db_stats_properties` requires SQL Server 2012 SP1; on 2012 RTM the procedure falls back to `STATS_DATE` and `STAT_HEADER`. Compatibility level below 130 uses the legacy auto-update threshold. Generated `UPDATE STATISTICS` text does not use `PERSIST_SAMPLE_PERCENT`. Durations are reported in seconds. The procedure does not update statistics.
