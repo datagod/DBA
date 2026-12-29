@@ -80,6 +80,11 @@ AS
 -- Reason:       Documented FindInjectionPoints progress messages and the optional @ShowProgress
 --               parameter. Finding rows and existing parameters are unchanged.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.6
+-- Date Revised: December 29, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.AnalyzeStatistics.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -209,7 +214,12 @@ VALUES
      N'Searches traces, audits, Extended Events, error logs, live sessions, login metadata, ring buffers, and leftover log-folder files for proof of logins for one login name. Lists time, login name, and source of each match.',
      N'@LoginName sysname, @Days int = 7, @StartDate datetime2(0) = NULL, @EndDate datetime2(0) = NULL, @Level varchar(20) = ''default'', @TopN int = 500, @MaxLogArchives int = 6, @IncludeOrphanedFiles bit = 0',
      N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'';',
-     N'@LoginName is required. Default window is the last 7 days. @StartDate / @EndDate set an explicit local-time range and override @Days. @Days = 0 keeps every retained event. @IncludeOrphanedFiles = 1 scans leftover log-folder files. The source summary reports the date window and elapsed seconds. @Level is default or detailed. Missing or unreadable sources are noted; the procedure still succeeds. Traces need ALTER TRACE, audit files need CONTROL SERVER on SQL Server 2019, and the error log needs EXECUTE on xp_readerrorlog.')
+     N'@LoginName is required. Default window is the last 7 days. @StartDate / @EndDate set an explicit local-time range and override @Days. @Days = 0 keeps every retained event. @IncludeOrphanedFiles = 1 scans leftover log-folder files. The source summary reports the date window and elapsed seconds. @Level is default or detailed. Missing or unreadable sources are noted; the procedure still succeeds. Traces need ALTER TRACE, audit files need CONTROL SERVER on SQL Server 2019, and the error log needs EXECUTE on xp_readerrorlog.'),
+    (12, N'dbo', N'AnalyzeStatistics', N'Performance',
+     N'Read-only statistics diagnostic. Reports stale stats, sample rates, ascending keys, histogram skew, and Query Store plan flips, with UPDATE STATISTICS recommendations. Does not update statistics.',
+     N'@Database sysname, @SchemaName sysname = NULL, @TableName sysname = NULL, @ProcedureName sysname = NULL, @QueryId bigint = NULL, @Days int = 7, @Level varchar(20) = ''default'', @TopN int = 50, @CheckAscendingKey bit = 1',
+     N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'';',
+     N'@Database is required. Optional @SchemaName / @TableName, @ProcedureName, or @QueryId narrow the scan to the slow report. @Days defaults to 7 for Query Store. @Level is default or detailed. @TopN defaults to 50 and is capped at 500. @CheckAscendingKey defaults to 1 and uses IDENT_CURRENT plus optional single-row index seeks; it does not scan tables. Query Store is skipped when it is off. Duration values are reported in seconds.')
 ;
 
 INSERT INTO @Usage
@@ -256,7 +266,11 @@ VALUES
     (N'ShowLoginActivity', 2, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 7;'),
     (N'ShowLoginActivity', 3, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @StartDate = ''20261201'', @EndDate = ''20261228'';'),
     (N'ShowLoginActivity', 4, N'EXEC dbo.ShowLoginActivity @LoginName = N''DOMAIN\SomeLogin'', @Days = 30, @Level = ''detailed'', @TopN = 200;'),
-    (N'ShowLoginActivity', 5, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 0, @IncludeOrphanedFiles = 1;')
+    (N'ShowLoginActivity', 5, N'EXEC dbo.ShowLoginActivity @LoginName = N''SomeLogin'', @Days = 0, @IncludeOrphanedFiles = 1;'),
+    (N'AnalyzeStatistics', 1, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'';'),
+    (N'AnalyzeStatistics', 2, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @SchemaName = N''dbo'', @TableName = N''Orders'', @Level = ''detailed'';'),
+    (N'AnalyzeStatistics', 3, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @ProcedureName = N''dbo.SlowReport'', @Days = 7;'),
+    (N'AnalyzeStatistics', 4, N'EXEC dbo.AnalyzeStatistics @Database = N''YourDatabase'', @QueryId = 42, @Level = ''detailed'';')
 ;
 
 DECLARE @Matches TABLE
