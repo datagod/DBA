@@ -105,6 +105,18 @@ AS
 -- Reason:       Registered dbo.Now, the SQL Server 2019+ current-activity snapshot for active
 --               sessions, blocking chains, running SQL, input buffers, and pending file I/O.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.10
+-- Date Revised: December 30, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.AnalyzeQueryPlan, which shreds one showplan XML document and returns
+--               prioritized findings for actual or estimated plans.
+---------------------------------------------------------------------------------------------------
+-- Version:      1.11
+-- Date Revised: December 31, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.AnalyzeBlocking, which snapshots current blocking chains and
+--               optional deadlock / blocked-process history with decoded wait resources.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -249,7 +261,17 @@ VALUES
      N'Snapshot of current instance activity: active sessions, head blockers and blocking chains, the submitted batch, the SQL currently running, and pending file I/O.',
      N'@Database sysname = NULL, @IncludeSleeping bit = 0, @Print bit = 0, @WaitIfBlocked bit = 0, @WaitSeconds tinyint = 3',
      N'EXEC dbo.Now;',
-     N'EXEC dbo.Now with no parameters works. @Database limits the snapshot to one database and still walks related blockers. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or @IncludeSleeping = 1. Default output is result sets; @Print = 1 adds summary banners. @WaitIfBlocked defaults to 0. Durations are reported in seconds. Requires VIEW SERVER STATE.')
+     N'EXEC dbo.Now with no parameters works. @Database limits the snapshot to one database and still walks related blockers. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or @IncludeSleeping = 1. Default output is result sets; @Print = 1 adds summary banners. @WaitIfBlocked defaults to 0. Durations are reported in seconds. Requires VIEW SERVER STATE.'),
+    (15, N'dbo', N'AnalyzeQueryPlan', N'Performance',
+     N'Analyzes one execution plan by shredding showplan XML and returning prioritized findings: root metrics, hotspots, cardinality misses, residual predicates, lookups, spills, waits, and parameter sniffing.',
+     N'@PlanXml xml = NULL, @SessionId int = NULL, @PlanHandle varbinary(64) = NULL, @Database sysname = NULL, @QueryId bigint = NULL, @TopN int = 10, @Level varchar(10) = ''summary''',
+     N'EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml;',
+     N'Provide exactly one source: @PlanXml, @SessionId, @PlanHandle, or @Database with @QueryId. Prefer an actual plan. @SessionId needs lightweight profiling and VIEW SERVER STATE. @PlanHandle uses last-query-plan stats when LAST_QUERY_PLAN_STATS or trace flag 2451 is on, otherwise the estimated cached plan. Query Store plans are estimated only. @Level is summary or detailed. @TopN defaults to 10. Times are reported in seconds.'),
+    (16, N'dbo', N'AnalyzeBlocking', N'Monitoring',
+     N'Analyzes blocked processes right now: chain trees, session detail, decoded wait resources, locks, transactions, SQL, findings, and optional deadlock / blocked-process history.',
+     N'@Database sysname = NULL, @MinWaitSeconds decimal(12,3) = 0, @IncludePlans bit = 0, @IncludeLocks bit = 1, @IncludeHistory bit = 1, @HistoryHours int = 24, @Level varchar(10) = ''detailed'', @Print bit = 0',
+     N'EXEC dbo.AnalyzeBlocking;',
+     N'EXEC dbo.AnalyzeBlocking with no parameters works. @Database limits the snapshot and still walks related blockers. @MinWaitSeconds defaults to 0. @IncludeLocks defaults to 1. @IncludeHistory defaults to 1 and reads system_health deadlocks plus blocked_process_report from any XE session that captures it. @HistoryHours defaults to 24 and is capped at 168. @Level is summary or detailed. @Print = 1 writes a readable chain tree. Returns a No blocking detected summary row when nothing is blocked. Times are reported in seconds. Requires VIEW SERVER STATE.')
 ;
 
 INSERT INTO @Usage
@@ -311,7 +333,18 @@ VALUES
     (N'Now', 2, N'EXEC dbo.Now @Database = N''YourDatabase'';'),
     (N'Now', 3, N'EXEC dbo.Now @IncludeSleeping = 1;'),
     (N'Now', 4, N'EXEC dbo.Now @Print = 1;'),
-    (N'Now', 5, N'EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;')
+    (N'Now', 5, N'EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;'),
+    (N'AnalyzeQueryPlan', 1, N'EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml;'),
+    (N'AnalyzeQueryPlan', 2, N'EXEC dbo.AnalyzeQueryPlan @SessionId = 57;'),
+    (N'AnalyzeQueryPlan', 3, N'EXEC dbo.AnalyzeQueryPlan @PlanHandle = @PlanHandle;'),
+    (N'AnalyzeQueryPlan', 4, N'EXEC dbo.AnalyzeQueryPlan @Database = N''YourDatabase'', @QueryId = 42;'),
+    (N'AnalyzeQueryPlan', 5, N'EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml, @Level = ''detailed'', @TopN = 20;'),
+    (N'AnalyzeBlocking', 1, N'EXEC dbo.AnalyzeBlocking;'),
+    (N'AnalyzeBlocking', 2, N'EXEC dbo.AnalyzeBlocking @Database = N''YourDatabase'';'),
+    (N'AnalyzeBlocking', 3, N'EXEC dbo.AnalyzeBlocking @MinWaitSeconds = 5, @IncludeLocks = 1;'),
+    (N'AnalyzeBlocking', 4, N'EXEC dbo.AnalyzeBlocking @IncludePlans = 1, @Level = ''detailed'';'),
+    (N'AnalyzeBlocking', 5, N'EXEC dbo.AnalyzeBlocking @IncludeHistory = 1, @HistoryHours = 24;'),
+    (N'AnalyzeBlocking', 6, N'EXEC dbo.AnalyzeBlocking @Print = 1;')
 ;
 
 DECLARE @Matches TABLE

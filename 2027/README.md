@@ -18,6 +18,8 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.AnalyzeStatistics` | `AnalyzeStatistics.sql` | Read-only statistics diagnostic for stale stats, sample rates, confirmed ascending keys, histogram skew, and expensive or flipping queries. Uses Query Store when available and otherwise the plan cache. Recommends `UPDATE STATISTICS` without executing it. |
 | `dbo.AnalyzeStatistics2012` | `AnalyzeStatistics2012.sql` | Same read-only statistics diagnostic for SQL Server 2012 and later. Uses the plan cache and `DBCC SHOW_STATISTICS`. This is the 2012+ procedure; `dbo.AnalyzeStatistics` remains the 2019+ version. |
 | `dbo.Now` | `Now.sql` | Snapshot of current instance activity: active sessions, head blockers and blocking chains, the submitted batch, the SQL currently running, and pending file I/O. |
+| `dbo.AnalyzeQueryPlan` | `AnalyzeQueryPlan.sql` | Analyzes one execution plan from pasted showplan XML, a live session, a plan handle, or Query Store, and returns prioritized findings. |
+| `dbo.AnalyzeBlocking` | `AnalyzeBlocking.sql` | Analyzes blocked processes right now: chain trees, session detail, decoded wait resources, locks, transactions, SQL, findings, and optional deadlock / blocked-process history. |
 
 ## ShowLoginActivity
 
@@ -68,3 +70,28 @@ EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;
 ```
 
 `EXEC dbo.Now` with no parameters returns five result sets: snapshot summary, blocking chains, session activity, current statement plus batch and input buffer, and pending file I/O. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or `@IncludeSleeping = 1`. `@Database` limits the snapshot and still includes related blockers. Default output is result sets; `@Print = 1` adds summary banners. The three-second wait after blocking is off unless `@WaitIfBlocked = 1`. Durations are reported in seconds. The procedure creates and runs at database compatibility level 100. `Procedures/Now.sql` remains the SQL Server 2012 variant.
+
+## AnalyzeQueryPlan
+
+```sql
+EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml;
+EXEC dbo.AnalyzeQueryPlan @SessionId = 57;
+EXEC dbo.AnalyzeQueryPlan @PlanHandle = @PlanHandle;
+EXEC dbo.AnalyzeQueryPlan @Database = N'YourDatabase', @QueryId = 42;
+EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml, @Level = 'detailed', @TopN = 20;
+```
+
+Provide exactly one plan source. Prefer an actual plan with runtime counters. `@SessionId` reads `sys.dm_exec_query_statistics_xml` and needs lightweight profiling. `@PlanHandle` reads `sys.dm_exec_query_plan_stats` when `LAST_QUERY_PLAN_STATS` or trace flag 2451 is on, and otherwise falls back to the estimated cached plan. Query Store plans are estimated only. Default result sets are SUMMARY, FINDINGS, OPERATORS, and WAITS or PARAMETERS when those elements are present. `@Level = 'detailed'` returns every operator. Times are reported in seconds. The procedure creates and runs at database compatibility level 100.
+
+## AnalyzeBlocking
+
+```sql
+EXEC dbo.AnalyzeBlocking;
+EXEC dbo.AnalyzeBlocking @Database = N'YourDatabase';
+EXEC dbo.AnalyzeBlocking @MinWaitSeconds = 5, @IncludeLocks = 1;
+EXEC dbo.AnalyzeBlocking @IncludePlans = 1, @Level = 'detailed';
+EXEC dbo.AnalyzeBlocking @IncludeHistory = 1, @HistoryHours = 24;
+EXEC dbo.AnalyzeBlocking @Print = 1;
+```
+
+`EXEC dbo.AnalyzeBlocking` with no parameters snapshots current blocking. Default result sets are SUMMARY, FINDINGS, CHAINS, SESSIONS, LOCKS, TRANSACTIONS, SQL, and HISTORY_DEADLOCKS / HISTORY_BLOCKED_PROCESS. `@Level = 'summary'` returns SUMMARY, FINDINGS, CHAINS, and history. When nothing is blocked, SUMMARY reports `No blocking detected` and history is still returned if requested. Wait resources are decoded for KEY, PAGE, RID, OBJECT, and related lock types. CXPACKET self-waits are excluded from lock-blocking chains. `@Print = 1` writes a readable chain tree. Times are reported in seconds. Requires VIEW SERVER STATE. The procedure creates and runs at database compatibility level 100.
