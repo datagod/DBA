@@ -117,6 +117,12 @@ AS
 -- Reason:       Registered dbo.AnalyzeBlocking, which snapshots current blocking chains and
 --               optional deadlock / blocked-process history with decoded wait resources.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.12
+-- Date Revised: December 31, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.AnalyzeJobs, which reports SQL Agent jobs and steps that ran
+--               over the past @Hours hours with names, duration in seconds, and success or failure.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -271,7 +277,12 @@ VALUES
      N'Analyzes blocked processes right now: chain trees, session detail, decoded wait resources, locks, transactions, SQL, findings, and optional deadlock / blocked-process history.',
      N'@Database sysname = NULL, @MinWaitSeconds decimal(12,3) = 0, @IncludePlans bit = 0, @IncludeLocks bit = 1, @IncludeHistory bit = 1, @HistoryHours int = 24, @Level varchar(10) = ''detailed'', @Print bit = 0',
      N'EXEC dbo.AnalyzeBlocking;',
-     N'EXEC dbo.AnalyzeBlocking with no parameters works. @Database limits the snapshot and still walks related blockers. @MinWaitSeconds defaults to 0. @IncludeLocks defaults to 1. @IncludeHistory defaults to 1 and reads system_health deadlocks plus blocked_process_report from any XE session that captures it. @HistoryHours defaults to 24 and is capped at 168. @Level is summary or detailed. @Print = 1 writes a readable chain tree. Returns a No blocking detected summary row when nothing is blocked. Times are reported in seconds. Requires VIEW SERVER STATE.')
+     N'EXEC dbo.AnalyzeBlocking with no parameters works. @Database limits the snapshot and still walks related blockers. @MinWaitSeconds defaults to 0. @IncludeLocks defaults to 1. @IncludeHistory defaults to 1 and reads system_health deadlocks plus blocked_process_report from any XE session that captures it. @HistoryHours defaults to 24 and is capped at 168. @Level is summary or detailed. @Print = 1 writes a readable chain tree. Returns a No blocking detected summary row when nothing is blocked. Times are reported in seconds. Requires VIEW SERVER STATE.'),
+    (17, N'dbo', N'AnalyzeJobs', N'Monitoring',
+     N'Reports SQL Agent jobs and steps that ran over the past @Hours hours. Shows job name, step name, category, owner, duration in seconds, and success or failure, plus currently running jobs and a compact failure list.',
+     N'@Hours int = 24, @JobName nvarchar(128) = NULL, @FailedOnly bit = 0, @IncludeSteps bit = 1, @IncludeMessages bit = 1, @Level varchar(10) = ''summary''',
+     N'EXEC dbo.AnalyzeJobs;',
+     N'@Hours defaults to 24 and must be 1 to 8760. @JobName is a LIKE filter; a value with no wildcard is wrapped in %. @FailedOnly = 1 keeps failed jobs, runs, and steps. @IncludeSteps defaults to 1. @IncludeMessages defaults to 1. @Level is summary or detailed. Result sets are SUMMARY, JOB_RUNS, STEP_RUNS, RUNNING_NOW, and FAILURES. FAILURES is always returned. Times are reported in seconds. Needs permission to read msdb job history. VIEW SERVER STATE is needed to decode Agent job-step SPIDs.')
 ;
 
 INSERT INTO @Usage
@@ -344,7 +355,12 @@ VALUES
     (N'AnalyzeBlocking', 3, N'EXEC dbo.AnalyzeBlocking @MinWaitSeconds = 5, @IncludeLocks = 1;'),
     (N'AnalyzeBlocking', 4, N'EXEC dbo.AnalyzeBlocking @IncludePlans = 1, @Level = ''detailed'';'),
     (N'AnalyzeBlocking', 5, N'EXEC dbo.AnalyzeBlocking @IncludeHistory = 1, @HistoryHours = 24;'),
-    (N'AnalyzeBlocking', 6, N'EXEC dbo.AnalyzeBlocking @Print = 1;')
+    (N'AnalyzeBlocking', 6, N'EXEC dbo.AnalyzeBlocking @Print = 1;'),
+    (N'AnalyzeJobs', 1, N'EXEC dbo.AnalyzeJobs;'),
+    (N'AnalyzeJobs', 2, N'EXEC dbo.AnalyzeJobs @Hours = 24;'),
+    (N'AnalyzeJobs', 3, N'EXEC dbo.AnalyzeJobs @Hours = 1, @FailedOnly = 1;'),
+    (N'AnalyzeJobs', 4, N'EXEC dbo.AnalyzeJobs @JobName = N''%Backup%'', @IncludeSteps = 0;'),
+    (N'AnalyzeJobs', 5, N'EXEC dbo.AnalyzeJobs @Hours = 24, @Level = ''detailed'';')
 ;
 
 DECLARE @Matches TABLE
