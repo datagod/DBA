@@ -1,7 +1,4 @@
 
-
-
-
 USE [DBATools];
 GO
 
@@ -11,29 +8,27 @@ AS
 BEGIN
     SET NOCOUNT ON;
 
-    -- Default to the most recent capture
-    IF @CaptureID IS NULL
+    -- Validate CaptureID only when one is specified
+    IF @CaptureID IS NOT NULL
+       AND NOT EXISTS
+       (
+           SELECT 1
+           FROM dbo.TableActivitySnapshots
+           WHERE CaptureID = @CaptureID
+       )
     BEGIN
-        SELECT TOP (1)
-            @CaptureID = CaptureID
-        FROM dbo.TableActivitySnapshots
-        ORDER BY SnapshotID DESC;
-    END;
-
-    IF @CaptureID IS NULL
-    BEGIN
-        RAISERROR('No activity snapshots found.', 16, 1);
+        RAISERROR('Specified CaptureID was not found.', 16, 1);
         RETURN;
     END;
 
+    -- Ensure activity snapshots exist
     IF NOT EXISTS
     (
         SELECT 1
         FROM dbo.TableActivitySnapshots
-        WHERE CaptureID = @CaptureID
     )
     BEGIN
-        RAISERROR('Specified CaptureID was not found.', 16, 1);
+        RAISERROR('No activity snapshots found.', 16, 1);
         RETURN;
     END;
 
@@ -77,22 +72,28 @@ BEGIN
                 THEN IntervalSeconds ELSE 0
             END) AS HistorySeconds
 
-
-
         FROM dbo.TableActivitySnapshots
-        WHERE CaptureID = @CaptureID
+
+        -- NULL means include ALL captures
+        WHERE (@CaptureID IS NULL OR CaptureID = @CaptureID)
+
         GROUP BY
             DatabaseName,
             SchemaName,
             TableName,
             ObjectID
+
         HAVING
                COALESCE(SUM(InsertDelta), 0) > 0
             OR COALESCE(SUM(UpdateDelta), 0) > 0
             OR COALESCE(SUM(DeleteDelta), 0) > 0
     )
     SELECT
-        @CaptureID AS CaptureID,
+        CASE
+            WHEN @CaptureID IS NULL THEN 'ALL'
+            ELSE CONVERT(VARCHAR(36), @CaptureID)
+        END AS CaptureID,
+
         DatabaseName,
         SchemaName,
         TableName,
@@ -138,6 +139,7 @@ BEGIN
         ) AS EstimatedHistoryRowsPer30Days
 
     FROM Activity
+
     ORDER BY
         EstimatedHistoryRowsPerHour DESC,
         SchemaName,
