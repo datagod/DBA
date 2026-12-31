@@ -16,7 +16,8 @@
   Result sets are SUMMARY, JOB_RUNS, STEP_RUNS (when @IncludeSteps = 1),
   RUNNING_NOW, and FAILURES. Times are reported in seconds.
   @IncludeReportServerJobs defaults to 0 and excludes SSRS Report Server
-  jobs from every result set. Pass 1 to include them.
+  jobs from every result set. Pass 1 to include them. When the flag is 0,
+  Report Server jobs are skipped before any temp table is loaded.
 */
 SET ANSI_NULLS ON
 GO
@@ -66,6 +67,15 @@ AS
 --               parameter is 1, those jobs are included and report path / subscription
 --               description are resolved from a Report Server catalog when that lookup succeeds.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.2
+-- Date Revised: December 31, 2026
+-- Author:       William McEvoy
+-- Reason:       When @IncludeReportServerJobs is 0, Report Server jobs are excluded before any
+--               temp table is loaded. Eligible job_ids are collected first, msdb history reads
+--               stay sargable on run_date and job_id, the 30-day baseline is aggregated only
+--               for those jobs, and Report Server catalog lookup runs only when the flag is 1.
+--               Result sets and caller-facing behavior are otherwise unchanged.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
 DECLARE
@@ -79,13 +89,15 @@ DECLARE
     @BaselineStart               datetime,
     @HistoryFrom                 datetime,
     @HistoryFromDate             int,
+    @BaselineFromDate            int,
+    @WindowStartDate             int,
     @AgentSessionId              int,
     @ElapsedSeconds              decimal(12, 3),
     @CatchMessage                nvarchar(400),
     @ExcludedReportServerJobs    int,
     @RsDatabase                  sysname,
     @RsSql                       nvarchar(max)
-SET @Version = '1.1'
+SET @Version = '1.2'
 SET @StartedAt = GETDATE()
 SET @SnapshotTime = @StartedAt
 SET @MajorVersion = CONVERT(tinyint,
@@ -143,6 +155,9 @@ SET @WindowStart = DATEADD(hour, -@Hours, @SnapshotTime)
 SET @BaselineStart = DATEADD(day, -30, @WindowStart)
 SET @HistoryFrom = DATEADD(day, -7, @BaselineStart)
 SET @HistoryFromDate = CONVERT(int, CONVERT(char(8), @HistoryFrom, 112))
+SET @BaselineFromDate = CONVERT(int, CONVERT(char(8), @BaselineStart, 112))
+SET @WindowStartDate = CONVERT(int, CONVERT(char(8), @WindowStart, 112))
+IF OBJECT_ID('tempdb..#EligibleJobs') IS NOT NULL DROP TABLE #EligibleJobs
 IF OBJECT_ID('tempdb..#Jobs') IS NOT NULL DROP TABLE #Jobs
 IF OBJECT_ID('tempdb..#History') IS NOT NULL DROP TABLE #History
 IF OBJECT_ID('tempdb..#JobRuns') IS NOT NULL DROP TABLE #JobRuns
@@ -152,6 +167,10 @@ IF OBJECT_ID('tempdb..#NextRun') IS NOT NULL DROP TABLE #NextRun
 IF OBJECT_ID('tempdb..#Running') IS NOT NULL DROP TABLE #Running
 IF OBJECT_ID('tempdb..#AgentSpid') IS NOT NULL DROP TABLE #AgentSpid
 IF OBJECT_ID('tempdb..#RsCatalog') IS NOT NULL DROP TABLE #RsCatalog
+CREATE TABLE #EligibleJobs
+(
+    JobId uniqueidentifier NOT NULL PRIMARY KEY
+)
 CREATE TABLE #Jobs
 (
     JobId                    uniqueidentifier NOT NULL PRIMARY KEY,
@@ -280,6 +299,67 @@ CREATE TABLE #AgentSpid
     Command             nvarchar(32)     NULL
 )
 BEGIN TRY
+    INSERT INTO #EligibleJobs (JobId)
+    SELECT j.job_id
+    FROM msdb.dbo.sysjobs AS j
+    LEFT JOIN msdb.dbo.syscategories AS c
+        ON c.category_id = j.category_id
+    WHERE (@JobFilter IS NULL OR j.name LIKE @JobFilter)
+      AND (
+            @IncludeReportServerJobs = 1
+            OR ISNULL(c.name, N'') <> N'Report Server'
+          )
+    IF @IncludeReportServerJobs = 0
+        DELETE e
+        FROM #EligibleJobs AS e
+        INNER JOIN msdb.dbo.sysjobs AS j
+            ON j.job_id = e.JobId
+        WHERE LEN(j.name) = 36
+          AND SUBSTRING(j.name, 9, 1) = N'-'
+          AND SUBSTRING(j.name, 14, 1) = N'-'
+          AND SUBSTRING(j.name, 19, 1) = N'-'
+          AND SUBSTRING(j.name, 24, 1) = N'-'
+          AND REPLACE(j.name, N'-', N'') NOT LIKE N'%[^0-9A-Fa-f]%'
+          AND EXISTS
+          (
+              SELECT 1
+              FROM msdb.dbo.sysjobsteps AS js
+              WHERE js.job_id = j.job_id
+                AND js.command LIKE N'%AddEvent%'
+                AND (
+                      js.command LIKE N'%ReportServer%'
+                      OR js.database_name LIKE N'ReportServer%'
+                    )
+          )
+    IF @IncludeReportServerJobs = 0
+        SELECT @ExcludedReportServerJobs = COUNT(*)
+        FROM msdb.dbo.sysjobs AS j
+        LEFT JOIN msdb.dbo.syscategories AS c
+            ON c.category_id = j.category_id
+        WHERE (@JobFilter IS NULL OR j.name LIKE @JobFilter)
+          AND (
+                c.name = N'Report Server'
+                OR (
+                    ISNULL(c.name, N'') <> N'Report Server'
+                    AND LEN(j.name) = 36
+                    AND SUBSTRING(j.name, 9, 1) = N'-'
+                    AND SUBSTRING(j.name, 14, 1) = N'-'
+                    AND SUBSTRING(j.name, 19, 1) = N'-'
+                    AND SUBSTRING(j.name, 24, 1) = N'-'
+                    AND REPLACE(j.name, N'-', N'') NOT LIKE N'%[^0-9A-Fa-f]%'
+                    AND EXISTS
+                    (
+                        SELECT 1
+                        FROM msdb.dbo.sysjobsteps AS js
+                        WHERE js.job_id = j.job_id
+                          AND js.command LIKE N'%AddEvent%'
+                          AND (
+                                js.command LIKE N'%ReportServer%'
+                                OR js.database_name LIKE N'ReportServer%'
+                              )
+                    )
+                  )
+              )
     INSERT INTO #Jobs (JobId, JobName, Category, OwnerName, Enabled, IsReportServerJob, IsGuidName, ReportName, SubscriptionDescription)
     SELECT
         j.job_id,
@@ -300,31 +380,29 @@ BEGIN TRY
         NULL,
         NULL
     FROM msdb.dbo.sysjobs AS j
+    INNER JOIN #EligibleJobs AS e
+        ON e.JobId = j.job_id
     LEFT JOIN msdb.dbo.syscategories AS c
         ON c.category_id = j.category_id
-    WHERE @JobFilter IS NULL
-       OR j.name LIKE @JobFilter
-    UPDATE j
-    SET IsReportServerJob = 1
-    FROM #Jobs AS j
-    WHERE j.Category = N'Report Server'
-       OR (
-            j.IsGuidName = 1
-            AND EXISTS
-            (
-                SELECT 1
-                FROM msdb.dbo.sysjobsteps AS js
-                WHERE js.job_id = j.JobId
-                  AND js.command LIKE N'%AddEvent%'
-                  AND (
-                        js.command LIKE N'%ReportServer%'
-                        OR js.database_name LIKE N'ReportServer%'
-                      )
-            )
-          )
-    SELECT @ExcludedReportServerJobs = COUNT(*)
-    FROM #Jobs
-    WHERE IsReportServerJob = 1
+    IF @IncludeReportServerJobs = 1
+        UPDATE j
+        SET IsReportServerJob = 1
+        FROM #Jobs AS j
+        WHERE j.Category = N'Report Server'
+           OR (
+                j.IsGuidName = 1
+                AND EXISTS
+                (
+                    SELECT 1
+                    FROM msdb.dbo.sysjobsteps AS js
+                    WHERE js.job_id = j.JobId
+                      AND js.command LIKE N'%AddEvent%'
+                      AND (
+                            js.command LIKE N'%ReportServer%'
+                            OR js.database_name LIKE N'ReportServer%'
+                          )
+                )
+              )
     IF @IncludeReportServerJobs = 1
        AND EXISTS (SELECT 1 FROM #Jobs WHERE IsReportServerJob = 1 AND IsGuidName = 1)
     BEGIN
@@ -360,6 +438,8 @@ BEGIN TRY
             ORDER BY CASE WHEN DatabaseName = N'ReportServer' THEN 0 WHEN DatabaseName LIKE N'ReportServer%' THEN 1 ELSE 2 END, DatabaseName
         END
     END
+    SELECT @AgentSessionId = MAX(session_id)
+    FROM msdb.dbo.syssessions
     INSERT INTO #NextRun (JobId, NextScheduledRun)
     SELECT
         js.job_id,
@@ -386,7 +466,7 @@ BEGIN TRY
     FROM msdb.dbo.sysjobactivity AS a
     INNER JOIN #Jobs AS j
         ON j.JobId = a.job_id
-    WHERE a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions)
+    WHERE a.session_id = @AgentSessionId
       AND a.next_scheduled_run_date IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM #NextRun AS n WHERE n.JobId = a.job_id)
     GROUP BY a.job_id
@@ -397,7 +477,7 @@ BEGIN TRY
     (
         SELECT job_id, NextScheduledRun = MIN(next_scheduled_run_date)
         FROM msdb.dbo.sysjobactivity
-        WHERE session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions)
+        WHERE session_id = @AgentSessionId
           AND next_scheduled_run_date IS NOT NULL
         GROUP BY job_id
     ) AS a
@@ -464,16 +544,84 @@ BEGIN TRY
         0,
         0
     FROM msdb.dbo.sysjobhistory AS h
-    LEFT JOIN #Jobs AS j
+    INNER JOIN #EligibleJobs AS e
+        ON e.JobId = h.job_id
+    INNER JOIN #Jobs AS j
         ON j.JobId = h.job_id
     LEFT JOIN msdb.dbo.sysjobsteps AS js
         ON js.job_id = h.job_id
        AND js.step_id = h.step_id
     WHERE h.run_date >= @HistoryFromDate
-      AND (
-            @JobFilter IS NULL
-            OR j.JobId IS NOT NULL
-          )
+    IF @JobFilter IS NULL
+        INSERT INTO #History
+        (
+            InstanceId, JobId, JobName, Category, OwnerName, StepId, StepName, Subsystem, DatabaseName,
+            SqlMessageId, SqlSeverity, MessageText, RunStatus, StatusText, StartTime, EndTime,
+            DurationSeconds, RetriesAttempted, ServerName, OnSuccessAction, OnFailAction,
+            InWindow, OverlapsWindow
+        )
+        SELECT
+            h.instance_id,
+            h.job_id,
+            N'(unknown job)',
+            NULL,
+            NULL,
+            h.step_id,
+            CASE WHEN h.step_id = 0 THEN ISNULL(NULLIF(h.step_name, N''), N'(Job outcome)') ELSE ISNULL(NULLIF(h.step_name, N''), js.step_name) END,
+            js.subsystem,
+            js.database_name,
+            h.sql_message_id,
+            h.sql_severity,
+            h.message,
+            h.run_status,
+            CASE h.run_status
+                WHEN 0 THEN 'Failed'
+                WHEN 1 THEN 'Succeeded'
+                WHEN 2 THEN 'Retry'
+                WHEN 3 THEN 'Canceled'
+                WHEN 4 THEN 'In Progress'
+                ELSE 'Unknown'
+            END,
+            CASE
+                WHEN h.run_date IS NULL OR h.run_date = 0 THEN NULL
+                ELSE DATEADD(second,
+                    (h.run_time / 10000) * 3600
+                    + ((h.run_time / 100) % 100) * 60
+                    + (h.run_time % 100),
+                    CONVERT(datetime, CONVERT(char(8), h.run_date), 112))
+            END,
+            CASE
+                WHEN h.run_date IS NULL OR h.run_date = 0 THEN NULL
+                ELSE DATEADD(second,
+                    ((h.run_duration / 10000) * 3600
+                     + ((h.run_duration / 100) % 100) * 60
+                     + (h.run_duration % 100))
+                    + (h.run_time / 10000) * 3600
+                    + ((h.run_time / 100) % 100) * 60
+                    + (h.run_time % 100),
+                    CONVERT(datetime, CONVERT(char(8), h.run_date), 112))
+            END,
+            CASE
+                WHEN h.run_duration IS NULL THEN NULL
+                ELSE (h.run_duration / 10000) * 3600
+                   + ((h.run_duration / 100) % 100) * 60
+                   + (h.run_duration % 100)
+            END,
+            h.retries_attempted,
+            h.server,
+            js.on_success_action,
+            js.on_fail_action,
+            0,
+            0
+        FROM msdb.dbo.sysjobhistory AS h
+        LEFT JOIN msdb.dbo.sysjobs AS sj
+            ON sj.job_id = h.job_id
+        LEFT JOIN msdb.dbo.sysjobsteps AS js
+            ON js.job_id = h.job_id
+           AND js.step_id = h.step_id
+        WHERE h.run_date >= @HistoryFromDate
+          AND sj.job_id IS NULL
+    CREATE NONCLUSTERED INDEX IX_History_JobStepInstance ON #History (JobId, StepId, InstanceId) INCLUDE (StartTime, EndTime, OverlapsWindow, RunStatus, DurationSeconds, RetriesAttempted)
     UPDATE #History
     SET
         InWindow = CASE WHEN StartTime >= @WindowStart AND StartTime <= @SnapshotTime THEN 1 ELSE 0 END,
@@ -522,18 +670,36 @@ BEGIN TRY
         ) AS v
     ) AS retry
     WHERE outcome.StepId = 0
+      AND outcome.OverlapsWindow = 1
     INSERT INTO #Baseline (JobId, AvgDurationSeconds30Day, BaselineRuns)
     SELECT
-        h.JobId,
-        CAST(AVG(CAST(h.DurationSeconds AS decimal(12, 1))) AS decimal(12, 1)),
+        h.job_id,
+        CAST(AVG(CAST(
+            (h.run_duration / 10000) * 3600
+            + ((h.run_duration / 100) % 100) * 60
+            + (h.run_duration % 100) AS decimal(12, 1))) AS decimal(12, 1)),
         COUNT(*)
-    FROM #History AS h
-    WHERE h.StepId = 0
-      AND h.StartTime >= @BaselineStart
-      AND h.StartTime < @WindowStart
-      AND h.DurationSeconds IS NOT NULL
-      AND h.RunStatus IN (0, 1, 3)
-    GROUP BY h.JobId
+    FROM msdb.dbo.sysjobhistory AS h
+    INNER JOIN #EligibleJobs AS e
+        ON e.JobId = h.job_id
+    WHERE h.step_id = 0
+      AND h.run_date >= @BaselineFromDate
+      AND h.run_date <= @WindowStartDate
+      AND h.run_duration IS NOT NULL
+      AND h.run_status IN (0, 1, 3)
+      AND h.run_date IS NOT NULL
+      AND h.run_date <> 0
+      AND DATEADD(second,
+            (h.run_time / 10000) * 3600
+            + ((h.run_time / 100) % 100) * 60
+            + (h.run_time % 100),
+            CONVERT(datetime, CONVERT(char(8), h.run_date), 112)) >= @BaselineStart
+      AND DATEADD(second,
+            (h.run_time / 10000) * 3600
+            + ((h.run_time / 100) % 100) * 60
+            + (h.run_time % 100),
+            CONVERT(datetime, CONVERT(char(8), h.run_date), 112)) < @WindowStart
+    GROUP BY h.job_id
     INSERT INTO #JobRuns
     (
         InstanceId, JobId, JobName, Category, OwnerName, StepName, StartTime, EndTime,
@@ -628,8 +794,6 @@ BEGIN TRY
             )
           )
       AND (@FailedOnly = 0 OR s.RunStatus = 0)
-    SELECT @AgentSessionId = MAX(session_id)
-    FROM msdb.dbo.syssessions
     INSERT INTO #Running
     (
         JobId, JobName, Category, OwnerName, CurrentStepId, CurrentStepName,
@@ -731,9 +895,8 @@ BEGIN TRY
     WHERE s.program_name LIKE N'SQLAgent - TSQL JobStep%'
       AND (@JobFilter IS NULL OR j.name LIKE @JobFilter)
       AND (
-            @IncludeReportServerJobs = 1
-            OR j.job_id IS NULL
-            OR NOT EXISTS (SELECT 1 FROM #Jobs AS rsj WHERE rsj.JobId = j.job_id AND rsj.IsReportServerJob = 1)
+            j.job_id IS NULL
+            OR EXISTS (SELECT 1 FROM #EligibleJobs AS e WHERE e.JobId = j.job_id)
           )
 END TRY
 BEGIN CATCH
