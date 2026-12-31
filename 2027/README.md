@@ -20,6 +20,7 @@ This folder holds advanced SQL Server procedures. Deploy `dbaHelp.sql` first, th
 | `dbo.Now` | `Now.sql` | Snapshot of current instance activity: active sessions, head blockers and blocking chains, the submitted batch, the SQL currently running, and pending file I/O. |
 | `dbo.AnalyzeQueryPlan` | `AnalyzeQueryPlan.sql` | Analyzes one execution plan from pasted showplan XML, a live session, a plan handle, or Query Store, and returns prioritized findings. |
 | `dbo.AnalyzeBlocking` | `AnalyzeBlocking.sql` | Analyzes blocked processes right now: chain trees, session detail, decoded wait resources, locks, transactions, SQL, findings, and optional deadlock / blocked-process history. |
+| `dbo.AnalyzeJobs` | `AnalyzeJobs.sql` | Reports SQL Agent jobs and steps that ran over the past `@Hours` hours, with names, duration in seconds, success or failure, running jobs, and a failure list. |
 
 ## ShowLoginActivity
 
@@ -95,3 +96,15 @@ EXEC dbo.AnalyzeBlocking @Print = 1;
 ```
 
 `EXEC dbo.AnalyzeBlocking` with no parameters snapshots current blocking. Default result sets are SUMMARY, FINDINGS, CHAINS, SESSIONS, LOCKS, TRANSACTIONS, SQL, and HISTORY_DEADLOCKS / HISTORY_BLOCKED_PROCESS. `@Level = 'summary'` returns SUMMARY, FINDINGS, CHAINS, and history. When nothing is blocked, SUMMARY reports `No blocking detected` and history is still returned if requested. Wait resources are decoded for KEY, PAGE, RID, OBJECT, and related lock types. CXPACKET self-waits are excluded from lock-blocking chains. `@Print = 1` writes a readable chain tree. Times are reported in seconds. Requires VIEW SERVER STATE. The procedure creates and runs at database compatibility level 100.
+
+## AnalyzeJobs
+
+```sql
+EXEC dbo.AnalyzeJobs;
+EXEC dbo.AnalyzeJobs @Hours = 24;
+EXEC dbo.AnalyzeJobs @Hours = 1, @FailedOnly = 1;
+EXEC dbo.AnalyzeJobs @JobName = N'%Backup%', @IncludeSteps = 0;
+EXEC dbo.AnalyzeJobs @Hours = 24, @Level = 'detailed';
+```
+
+`EXEC dbo.AnalyzeJobs` with no parameters looks back 24 hours. Result sets are SUMMARY (per job: runs, succeeded, failed, retried, canceled, last outcome, duration seconds versus the prior 30-day average, enabled, next scheduled run), JOB_RUNS (job outcome rows), STEP_RUNS (when `@IncludeSteps = 1`), RUNNING_NOW (current Agent session plus the matching SPID decoded from `SQLAgent - TSQL JobStep` program names), and FAILURES (always returned, newest first). Job, step, category, and owner names are shown; `job_id` appears only as an extra detailed column. `@JobName` is a LIKE filter. `@FailedOnly = 1` keeps failed jobs and steps. `@Level` is `summary` or `detailed`. Run duration is converted from the Agent HHMMSS integer, including values of 100 hours or more. Times are reported in seconds. Needs permission to read msdb job history. VIEW SERVER STATE is needed to decode Agent job-step SPIDs. The procedure creates and runs at database compatibility level 100.
