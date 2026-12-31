@@ -8,12 +8,15 @@
     EXEC dbo.AnalyzeJobs @Hours = 1, @FailedOnly = 1;
     EXEC dbo.AnalyzeJobs @JobName = N'%Backup%', @IncludeSteps = 0;
     EXEC dbo.AnalyzeJobs @Hours = 24, @Level = 'detailed';
+    EXEC dbo.AnalyzeJobs @IncludeReportServerJobs = 1;
   Shows SQL Agent jobs and steps that ran over the past @Hours hours.
   Job, step, category, and owner names are resolved from msdb; job_id is
   never the only identifier. Run duration is converted from the Agent
   HHMMSS integer to seconds, including durations of 100 hours or more.
   Result sets are SUMMARY, JOB_RUNS, STEP_RUNS (when @IncludeSteps = 1),
   RUNNING_NOW, and FAILURES. Times are reported in seconds.
+  @IncludeReportServerJobs defaults to 0 and excludes SSRS Report Server
+  jobs from every result set. Pass 1 to include them.
 */
 SET ANSI_NULLS ON
 GO
@@ -29,12 +32,13 @@ PRINT 'Creating: AnalyzeJobs'
 GO
 CREATE PROCEDURE dbo.AnalyzeJobs
 (
-    @Hours            int           = 24,
-    @JobName          nvarchar(128) = NULL,
-    @FailedOnly       bit           = 0,
-    @IncludeSteps     bit           = 1,
-    @IncludeMessages  bit           = 1,
-    @Level            varchar(10)   = 'summary'
+    @Hours                   int           = 24,
+    @JobName                 nvarchar(128) = NULL,
+    @FailedOnly              bit           = 0,
+    @IncludeSteps            bit           = 1,
+    @IncludeMessages         bit           = 1,
+    @Level                   varchar(10)   = 'summary',
+    @IncludeReportServerJobs bit           = 0
 )
 AS
 ---------------------------------------------------------------------------------------------------
@@ -53,23 +57,35 @@ AS
 --               msdb.dbo.agent_datetime, includes overlapping runs, decodes Agent job-step
 --               SPIDs from program_name, and creates and runs at compatibility level 100.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.1
+-- Date Revised: December 31, 2026
+-- Author:       William McEvoy
+-- Reason:       Added @IncludeReportServerJobs (default 0) to exclude SSRS Report Server jobs
+--               from every result set. Jobs are identified by category Report Server, or by a
+--               GUID job name whose step command calls ReportServer AddEvent. When the
+--               parameter is 1, those jobs are included and report path / subscription
+--               description are resolved from a Report Server catalog when that lookup succeeds.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED
 DECLARE
-    @MajorVersion        tinyint,
-    @Version             varchar(10),
-    @LevelNorm           varchar(10),
-    @JobFilter           nvarchar(128),
-    @SnapshotTime        datetime,
-    @StartedAt           datetime,
-    @WindowStart         datetime,
-    @BaselineStart       datetime,
-    @HistoryFrom         datetime,
-    @HistoryFromDate     int,
-    @AgentSessionId      int,
-    @ElapsedSeconds      decimal(12, 3),
-    @CatchMessage        nvarchar(400)
-SET @Version = '1.0'
+    @MajorVersion                tinyint,
+    @Version                     varchar(10),
+    @LevelNorm                   varchar(10),
+    @JobFilter                   nvarchar(128),
+    @SnapshotTime                datetime,
+    @StartedAt                   datetime,
+    @WindowStart                 datetime,
+    @BaselineStart               datetime,
+    @HistoryFrom                 datetime,
+    @HistoryFromDate             int,
+    @AgentSessionId              int,
+    @ElapsedSeconds              decimal(12, 3),
+    @CatchMessage                nvarchar(400),
+    @ExcludedReportServerJobs    int,
+    @RsDatabase                  sysname,
+    @RsSql                       nvarchar(max)
+SET @Version = '1.1'
 SET @StartedAt = GETDATE()
 SET @SnapshotTime = @StartedAt
 SET @MajorVersion = CONVERT(tinyint,
@@ -98,6 +114,8 @@ IF @IncludeSteps IS NULL
     SET @IncludeSteps = 1
 IF @IncludeMessages IS NULL
     SET @IncludeMessages = 1
+IF @IncludeReportServerJobs IS NULL
+    SET @IncludeReportServerJobs = 0
 SET @LevelNorm = LOWER(LTRIM(RTRIM(ISNULL(@Level, 'summary'))))
 IF @LevelNorm NOT IN ('summary', 'detailed')
 BEGIN
@@ -133,13 +151,22 @@ IF OBJECT_ID('tempdb..#Baseline') IS NOT NULL DROP TABLE #Baseline
 IF OBJECT_ID('tempdb..#NextRun') IS NOT NULL DROP TABLE #NextRun
 IF OBJECT_ID('tempdb..#Running') IS NOT NULL DROP TABLE #Running
 IF OBJECT_ID('tempdb..#AgentSpid') IS NOT NULL DROP TABLE #AgentSpid
+IF OBJECT_ID('tempdb..#RsCatalog') IS NOT NULL DROP TABLE #RsCatalog
 CREATE TABLE #Jobs
 (
-    JobId         uniqueidentifier NOT NULL PRIMARY KEY,
-    JobName       sysname          NOT NULL,
-    Category      sysname          NULL,
-    OwnerName     nvarchar(128)    NULL,
-    Enabled       bit              NOT NULL
+    JobId                    uniqueidentifier NOT NULL PRIMARY KEY,
+    JobName                  sysname          NOT NULL,
+    Category                 sysname          NULL,
+    OwnerName                nvarchar(128)    NULL,
+    Enabled                  bit              NOT NULL,
+    IsReportServerJob        bit              NOT NULL,
+    IsGuidName               bit              NOT NULL,
+    ReportName               nvarchar(425)    NULL,
+    SubscriptionDescription  nvarchar(512)    NULL
+)
+CREATE TABLE #RsCatalog
+(
+    DatabaseName sysname NOT NULL PRIMARY KEY
 )
 CREATE TABLE #History
 (
@@ -253,18 +280,86 @@ CREATE TABLE #AgentSpid
     Command             nvarchar(32)     NULL
 )
 BEGIN TRY
-    INSERT INTO #Jobs (JobId, JobName, Category, OwnerName, Enabled)
+    INSERT INTO #Jobs (JobId, JobName, Category, OwnerName, Enabled, IsReportServerJob, IsGuidName, ReportName, SubscriptionDescription)
     SELECT
         j.job_id,
         j.name,
         c.name,
         SUSER_SNAME(j.owner_sid),
-        j.enabled
+        j.enabled,
+        0,
+        CASE
+            WHEN LEN(j.name) = 36
+             AND SUBSTRING(j.name, 9, 1) = N'-'
+             AND SUBSTRING(j.name, 14, 1) = N'-'
+             AND SUBSTRING(j.name, 19, 1) = N'-'
+             AND SUBSTRING(j.name, 24, 1) = N'-'
+             AND REPLACE(j.name, N'-', N'') NOT LIKE N'%[^0-9A-Fa-f]%' THEN 1
+            ELSE 0
+        END,
+        NULL,
+        NULL
     FROM msdb.dbo.sysjobs AS j
     LEFT JOIN msdb.dbo.syscategories AS c
         ON c.category_id = j.category_id
     WHERE @JobFilter IS NULL
        OR j.name LIKE @JobFilter
+    UPDATE j
+    SET IsReportServerJob = 1
+    FROM #Jobs AS j
+    WHERE j.Category = N'Report Server'
+       OR (
+            j.IsGuidName = 1
+            AND EXISTS
+            (
+                SELECT 1
+                FROM msdb.dbo.sysjobsteps AS js
+                WHERE js.job_id = j.JobId
+                  AND js.command LIKE N'%AddEvent%'
+                  AND (
+                        js.command LIKE N'%ReportServer%'
+                        OR js.database_name LIKE N'ReportServer%'
+                      )
+            )
+          )
+    SELECT @ExcludedReportServerJobs = COUNT(*)
+    FROM #Jobs
+    WHERE IsReportServerJob = 1
+    IF @IncludeReportServerJobs = 1
+       AND EXISTS (SELECT 1 FROM #Jobs WHERE IsReportServerJob = 1 AND IsGuidName = 1)
+    BEGIN
+        INSERT INTO #RsCatalog (DatabaseName)
+        SELECT d.name
+        FROM sys.databases AS d
+        WHERE d.state = 0
+          AND d.database_id > 4
+          AND HAS_DBACCESS(d.name) = 1
+        SET @RsDatabase = NULL
+        SELECT TOP (1) @RsDatabase = DatabaseName
+        FROM #RsCatalog
+        ORDER BY CASE WHEN DatabaseName = N'ReportServer' THEN 0 WHEN DatabaseName LIKE N'ReportServer%' THEN 1 ELSE 2 END, DatabaseName
+        WHILE @RsDatabase IS NOT NULL
+        BEGIN
+            BEGIN TRY
+                IF OBJECT_ID(QUOTENAME(@RsDatabase) + N'.[dbo].[ReportSchedule]', N'U') IS NOT NULL
+                   AND OBJECT_ID(QUOTENAME(@RsDatabase) + N'.[dbo].[Subscriptions]', N'U') IS NOT NULL
+                   AND OBJECT_ID(QUOTENAME(@RsDatabase) + N'.[dbo].[Catalog]', N'U') IS NOT NULL
+                BEGIN
+                    SET @RsSql = N'UPDATE j SET ReportName = ISNULL(NULLIF(c.Path, N''''), c.Name), SubscriptionDescription = s.Description FROM #Jobs AS j INNER JOIN ' + QUOTENAME(@RsDatabase) + N'.dbo.ReportSchedule AS rs ON j.IsGuidName = 1 AND rs.ScheduleID = CONVERT(uniqueidentifier, j.JobName) INNER JOIN ' + QUOTENAME(@RsDatabase) + N'.dbo.Catalog AS c ON c.ItemID = rs.ReportID LEFT JOIN ' + QUOTENAME(@RsDatabase) + N'.dbo.Subscriptions AS s ON s.SubscriptionID = rs.SubscriptionID WHERE j.IsReportServerJob = 1 AND j.ReportName IS NULL;'
+                    EXEC sys.sp_executesql @RsSql
+                    SET @RsSql = N'UPDATE j SET ReportName = ISNULL(NULLIF(c.Path, N''''), c.Name), SubscriptionDescription = s.Description FROM #Jobs AS j INNER JOIN ' + QUOTENAME(@RsDatabase) + N'.dbo.Subscriptions AS s ON j.IsGuidName = 1 AND s.SubscriptionID = CONVERT(uniqueidentifier, j.JobName) INNER JOIN ' + QUOTENAME(@RsDatabase) + N'.dbo.Catalog AS c ON c.ItemID = s.Report_OID WHERE j.IsReportServerJob = 1 AND j.ReportName IS NULL;'
+                    EXEC sys.sp_executesql @RsSql
+                END
+            END TRY
+            BEGIN CATCH
+            END CATCH
+            DELETE FROM #RsCatalog WHERE DatabaseName = @RsDatabase
+            SET @RsDatabase = NULL
+            SELECT TOP (1) @RsDatabase = DatabaseName
+            FROM #RsCatalog
+            ORDER BY CASE WHEN DatabaseName = N'ReportServer' THEN 0 WHEN DatabaseName LIKE N'ReportServer%' THEN 1 ELSE 2 END, DatabaseName
+        END
+    END
     INSERT INTO #NextRun (JobId, NextScheduledRun)
     SELECT
         js.job_id,
@@ -562,6 +657,7 @@ BEGIN TRY
     WHERE a.session_id = @AgentSessionId
       AND a.start_execution_date IS NOT NULL
       AND a.stop_execution_date IS NULL
+      AND (@IncludeReportServerJobs = 1 OR j.IsReportServerJob = 0)
       AND NOT EXISTS
       (
           SELECT 1
@@ -634,6 +730,11 @@ BEGIN TRY
        AND js.step_id = parsed.StepId
     WHERE s.program_name LIKE N'SQLAgent - TSQL JobStep%'
       AND (@JobFilter IS NULL OR j.name LIKE @JobFilter)
+      AND (
+            @IncludeReportServerJobs = 1
+            OR j.job_id IS NULL
+            OR NOT EXISTS (SELECT 1 FROM #Jobs AS rsj WHERE rsj.JobId = j.job_id AND rsj.IsReportServerJob = 1)
+          )
 END TRY
 BEGIN CATCH
     SET @CatchMessage = ERROR_MESSAGE()
@@ -647,11 +748,15 @@ INNER JOIN #AgentSpid AS sp
     ON sp.JobId = r.JobId
 WHERE sp.StepId IS NOT NULL
 SET @ElapsedSeconds = CAST(DATEDIFF(millisecond, @StartedAt, GETDATE()) / 1000.0 AS decimal(12, 3))
+IF @IncludeReportServerJobs = 0 AND ISNULL(@ExcludedReportServerJobs, 0) > 0
+    PRINT 'AnalyzeJobs excluded ' + CONVERT(varchar(12), @ExcludedReportServerJobs) + ' Report Server job(s). Pass @IncludeReportServerJobs = 1 to include them.'
 IF @LevelNorm = 'summary'
 BEGIN
     SELECT
         ReportSection              = CONVERT(varchar(40), 'SUMMARY'),
         JobName                    = x.JobName,
+        ReportName                 = x.ReportName,
+        SubscriptionDescription    = x.SubscriptionDescription,
         Category                   = x.Category,
         OwnerName                  = x.OwnerName,
         Enabled                    = x.Enabled,
@@ -674,6 +779,8 @@ BEGIN
     (
         SELECT
             j.JobName,
+            ReportName = MAX(j.ReportName),
+            SubscriptionDescription = MAX(j.SubscriptionDescription),
             j.Category,
             j.OwnerName,
             j.Enabled,
@@ -707,6 +814,7 @@ BEGIN
         ) AS lastRun
         WHERE h.StepId = 0
           AND h.OverlapsWindow = 1
+          AND (@IncludeReportServerJobs = 1 OR j.IsReportServerJob = 0)
         GROUP BY j.JobName, j.Category, j.OwnerName, j.Enabled
     ) AS x
     WHERE @FailedOnly = 0
@@ -715,6 +823,8 @@ BEGIN
     SELECT
         ReportSection        = CONVERT(varchar(40), 'JOB_RUNS'),
         JobName              = r.JobName,
+        ReportName           = jn.ReportName,
+        SubscriptionDescription = jn.SubscriptionDescription,
         Category             = r.Category,
         OwnerName            = r.OwnerName,
         StepName             = r.StepName,
@@ -727,6 +837,10 @@ BEGIN
         Message              = CASE WHEN @IncludeMessages = 1 THEN r.MessageText ELSE NULL END,
         LongerThanUsual      = r.LongerThanUsual
     FROM #JobRuns AS r
+    LEFT JOIN #Jobs AS jn
+        ON jn.JobId = r.JobId
+    WHERE @IncludeReportServerJobs = 1
+       OR ISNULL(jn.IsReportServerJob, 0) = 0
     ORDER BY r.StartTime DESC, r.JobName, r.InstanceId DESC
 END
 ELSE
@@ -734,6 +848,8 @@ BEGIN
     SELECT
         ReportSection              = CONVERT(varchar(40), 'SUMMARY'),
         JobName                    = x.JobName,
+        ReportName                 = x.ReportName,
+        SubscriptionDescription    = x.SubscriptionDescription,
         Category                   = x.Category,
         OwnerName                  = x.OwnerName,
         Enabled                    = x.Enabled,
@@ -760,6 +876,8 @@ BEGIN
         SELECT
             j.JobId,
             j.JobName,
+            ReportName = MAX(j.ReportName),
+            SubscriptionDescription = MAX(j.SubscriptionDescription),
             j.Category,
             j.OwnerName,
             j.Enabled,
@@ -794,6 +912,7 @@ BEGIN
         ) AS lastRun
         WHERE h.StepId = 0
           AND h.OverlapsWindow = 1
+          AND (@IncludeReportServerJobs = 1 OR j.IsReportServerJob = 0)
         GROUP BY j.JobId, j.JobName, j.Category, j.OwnerName, j.Enabled
     ) AS x
     WHERE @FailedOnly = 0
@@ -802,6 +921,8 @@ BEGIN
     SELECT
         ReportSection        = CONVERT(varchar(40), 'JOB_RUNS'),
         JobName              = r.JobName,
+        ReportName           = jn.ReportName,
+        SubscriptionDescription = jn.SubscriptionDescription,
         Category             = r.Category,
         OwnerName            = r.OwnerName,
         StepName             = r.StepName,
@@ -818,6 +939,10 @@ BEGIN
         InstanceId           = r.InstanceId,
         JobId                = r.JobId
     FROM #JobRuns AS r
+    LEFT JOIN #Jobs AS jn
+        ON jn.JobId = r.JobId
+    WHERE @IncludeReportServerJobs = 1
+       OR ISNULL(jn.IsReportServerJob, 0) = 0
     ORDER BY r.StartTime DESC, r.JobName, r.InstanceId DESC
 END
 IF @IncludeSteps = 1
@@ -826,6 +951,8 @@ BEGIN
         SELECT
             ReportSection            = CONVERT(varchar(40), 'STEP_RUNS'),
             JobName                  = s.JobName,
+            ReportName               = jn.ReportName,
+            SubscriptionDescription  = jn.SubscriptionDescription,
             Category                 = s.Category,
             OwnerName                = s.OwnerName,
             StepId                   = s.StepId,
@@ -842,11 +969,17 @@ BEGIN
             Message                  = CASE WHEN @IncludeMessages = 1 THEN s.MessageText ELSE NULL END,
             FailedButJobSucceeded    = s.FailedButJobSucceeded
         FROM #StepRuns AS s
+        LEFT JOIN #Jobs AS jn
+            ON jn.JobId = s.JobId
+        WHERE @IncludeReportServerJobs = 1
+           OR ISNULL(jn.IsReportServerJob, 0) = 0
         ORDER BY s.StartTime DESC, s.JobName, s.StepId, s.InstanceId DESC
     ELSE
         SELECT
             ReportSection            = CONVERT(varchar(40), 'STEP_RUNS'),
             JobName                  = s.JobName,
+            ReportName               = jn.ReportName,
+            SubscriptionDescription  = jn.SubscriptionDescription,
             Category                 = s.Category,
             OwnerName                = s.OwnerName,
             StepId                   = s.StepId,
@@ -888,12 +1021,18 @@ BEGIN
             JobRunInstanceId         = s.JobRunInstanceId,
             JobId                    = s.JobId
         FROM #StepRuns AS s
+        LEFT JOIN #Jobs AS jn
+            ON jn.JobId = s.JobId
+        WHERE @IncludeReportServerJobs = 1
+           OR ISNULL(jn.IsReportServerJob, 0) = 0
         ORDER BY s.StartTime DESC, s.JobName, s.StepId, s.InstanceId DESC
 END
 IF @LevelNorm = 'summary'
     SELECT
         ReportSection        = CONVERT(varchar(40), 'RUNNING_NOW'),
         JobName              = r.JobName,
+        ReportName           = jn.ReportName,
+        SubscriptionDescription = jn.SubscriptionDescription,
         Category             = r.Category,
         OwnerName            = r.OwnerName,
         CurrentStepId        = COALESCE(sp.StepId, r.CurrentStepId),
@@ -907,11 +1046,15 @@ IF @LevelNorm = 'summary'
     FROM #Running AS r
     LEFT JOIN #AgentSpid AS sp
         ON sp.JobId = r.JobId
+    LEFT JOIN #Jobs AS jn
+        ON jn.JobId = r.JobId
     ORDER BY r.StartTime, r.JobName, sp.SessionId
 ELSE
     SELECT
         ReportSection        = CONVERT(varchar(40), 'RUNNING_NOW'),
         JobName              = COALESCE(r.JobName, sp.JobName),
+        ReportName           = jn.ReportName,
+        SubscriptionDescription = jn.SubscriptionDescription,
         Category             = r.Category,
         OwnerName            = r.OwnerName,
         CurrentStepId        = COALESCE(sp.StepId, r.CurrentStepId),
@@ -931,13 +1074,21 @@ ELSE
     FROM #Running AS r
     FULL JOIN #AgentSpid AS sp
         ON sp.JobId = r.JobId
-    WHERE COALESCE(r.JobName, sp.JobName) IS NOT NULL
-       OR sp.SessionId IS NOT NULL
+    LEFT JOIN #Jobs AS jn
+        ON jn.JobId = COALESCE(r.JobId, sp.JobId)
+    WHERE (COALESCE(r.JobName, sp.JobName) IS NOT NULL
+       OR sp.SessionId IS NOT NULL)
+      AND (
+            @IncludeReportServerJobs = 1
+            OR ISNULL(jn.IsReportServerJob, 0) = 0
+          )
     ORDER BY r.StartTime, COALESCE(r.JobName, sp.JobName), sp.SessionId
 SELECT
     ReportSection        = CONVERT(varchar(40), 'FAILURES'),
     FailureTime          = f.StartTime,
     JobName              = f.JobName,
+    ReportName           = f.ReportName,
+    SubscriptionDescription = f.SubscriptionDescription,
     Category             = f.Category,
     OwnerName            = f.OwnerName,
     StepId               = f.StepId,
@@ -950,6 +1101,8 @@ FROM
     SELECT
         h.StartTime,
         h.JobName,
+        ReportName = jn.ReportName,
+        SubscriptionDescription = jn.SubscriptionDescription,
         h.Category,
         h.OwnerName,
         h.StepId,
@@ -959,9 +1112,12 @@ FROM
         h.MessageText,
         h.InstanceId
     FROM #History AS h
+    LEFT JOIN #Jobs AS jn
+        ON jn.JobId = h.JobId
     WHERE h.OverlapsWindow = 1
       AND h.RunStatus = 0
       AND (@JobFilter IS NULL OR h.JobName LIKE @JobFilter)
+      AND (@IncludeReportServerJobs = 1 OR ISNULL(jn.IsReportServerJob, 0) = 0)
 ) AS f
 ORDER BY f.StartTime DESC, f.InstanceId DESC
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED
