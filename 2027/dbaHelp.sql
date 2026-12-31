@@ -105,6 +105,12 @@ AS
 -- Reason:       Registered dbo.Now, the SQL Server 2019+ current-activity snapshot for active
 --               sessions, blocking chains, running SQL, input buffers, and pending file I/O.
 ---------------------------------------------------------------------------------------------------
+-- Version:      1.10
+-- Date Revised: December 30, 2026
+-- Author:       William McEvoy
+-- Reason:       Registered dbo.AnalyzeQueryPlan, which shreds one showplan XML document and returns
+--               prioritized findings for actual or estimated plans.
+---------------------------------------------------------------------------------------------------
 SET NOCOUNT ON
 
 DECLARE
@@ -249,7 +255,12 @@ VALUES
      N'Snapshot of current instance activity: active sessions, head blockers and blocking chains, the submitted batch, the SQL currently running, and pending file I/O.',
      N'@Database sysname = NULL, @IncludeSleeping bit = 0, @Print bit = 0, @WaitIfBlocked bit = 0, @WaitSeconds tinyint = 3',
      N'EXEC dbo.Now;',
-     N'EXEC dbo.Now with no parameters works. @Database limits the snapshot to one database and still walks related blockers. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or @IncludeSleeping = 1. Default output is result sets; @Print = 1 adds summary banners. @WaitIfBlocked defaults to 0. Durations are reported in seconds. Requires VIEW SERVER STATE.')
+     N'EXEC dbo.Now with no parameters works. @Database limits the snapshot to one database and still walks related blockers. Sleeping sessions are omitted unless they are blocking, blocked, holding an open transaction, or @IncludeSleeping = 1. Default output is result sets; @Print = 1 adds summary banners. @WaitIfBlocked defaults to 0. Durations are reported in seconds. Requires VIEW SERVER STATE.'),
+    (15, N'dbo', N'AnalyzeQueryPlan', N'Performance',
+     N'Analyzes one execution plan by shredding showplan XML and returning prioritized findings: root metrics, hotspots, cardinality misses, residual predicates, lookups, spills, waits, and parameter sniffing.',
+     N'@PlanXml xml = NULL, @SessionId int = NULL, @PlanHandle varbinary(64) = NULL, @Database sysname = NULL, @QueryId bigint = NULL, @TopN int = 10, @Level varchar(10) = ''summary''',
+     N'EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml;',
+     N'Provide exactly one source: @PlanXml, @SessionId, @PlanHandle, or @Database with @QueryId. Prefer an actual plan. @SessionId needs lightweight profiling and VIEW SERVER STATE. @PlanHandle uses last-query-plan stats when LAST_QUERY_PLAN_STATS or trace flag 2451 is on, otherwise the estimated cached plan. Query Store plans are estimated only. @Level is summary or detailed. @TopN defaults to 10. Times are reported in seconds.')
 ;
 
 INSERT INTO @Usage
@@ -311,7 +322,12 @@ VALUES
     (N'Now', 2, N'EXEC dbo.Now @Database = N''YourDatabase'';'),
     (N'Now', 3, N'EXEC dbo.Now @IncludeSleeping = 1;'),
     (N'Now', 4, N'EXEC dbo.Now @Print = 1;'),
-    (N'Now', 5, N'EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;')
+    (N'Now', 5, N'EXEC dbo.Now @WaitIfBlocked = 1, @WaitSeconds = 3;'),
+    (N'AnalyzeQueryPlan', 1, N'EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml;'),
+    (N'AnalyzeQueryPlan', 2, N'EXEC dbo.AnalyzeQueryPlan @SessionId = 57;'),
+    (N'AnalyzeQueryPlan', 3, N'EXEC dbo.AnalyzeQueryPlan @PlanHandle = @PlanHandle;'),
+    (N'AnalyzeQueryPlan', 4, N'EXEC dbo.AnalyzeQueryPlan @Database = N''YourDatabase'', @QueryId = 42;'),
+    (N'AnalyzeQueryPlan', 5, N'EXEC dbo.AnalyzeQueryPlan @PlanXml = @PlanXml, @Level = ''detailed'', @TopN = 20;')
 ;
 
 DECLARE @Matches TABLE
